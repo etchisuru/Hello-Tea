@@ -1,5 +1,5 @@
 ﻿#target illustrator
-/* Label Plates 1.0.1 | Разбор этикетки | Adobe Illustrator, ExtendScript ES3
+/* Label Plates 1.0.2 | Разбор этикетки | Adobe Illustrator, ExtendScript ES3
    Local only. Never saves the document. Source artwork is read, not repainted.
    The 8244 mask profile records geometry relative to the label cut, in points. */
 (function () {
@@ -190,7 +190,7 @@
                 note(s,"Есть объект шире монтажной области. Проверьте группировку и вылеты.");
             }
             a={x:x,b:b,layer:here};
-            s[k].push(a); s.box[k]=union(s.box[k],b);
+            s[k].push(a);
             if(k==="die" && (!s.cut || w(b)*h(b)>w(s.cut)*h(s.cut))) s.cut=b;
         }
     }
@@ -352,18 +352,33 @@
             if(x.typename==="GroupItem")for(var k=0;k<x.pageItems.length;k++) if(aboveLabel(x.pageItems[k]))return true;
             return false;
         }
-        var rest=[],i,a;s.box.art=null;
+        var rest=[],i,a;
         for(i=0;i<s.art.length;i++){
             a=s.art[i];
             if(a.b[3]>s.cut[1]+15 && aboveLabel(a.x)){
-                s.head.push(a);s.box.head=union(s.box.head,a.b);
-            } else {rest.push(a);s.box.art=union(s.box.art,a.b);}
+                s.head.push(a);
+            } else {rest.push(a);}
         }
         s.art=rest;
     }
+    function validBounds(b) {
+        if(!b || b.length!==4)return false;
+        for(var i=0;i<4;i++)if(typeof b[i]!=="number" || !isFinite(b[i]))return false;
+        return b[0]<=b[2] && b[1]>=b[3];
+    }
+    // Derive geometry from the same objects that will be copied, after classification.
+    function itemBounds(items) {
+        var result=null,b,i;
+        if(!items)return null;
+        for(i=0;i<items.length;i++){
+            b=val(items[i],"b",null);
+            if(validBounds(b))result=union(result,b);
+        }
+        return result;
+    }
     function scan(idx) {
         var board=doc.artboards[idx],a=board.artboardRect;
-        var s={idx:idx,name:board.name,rect:[a[0],a[1],a[2],a[3]],head:[],dim:[],die:[],art:[],box:{},busy:[],
+        var s={idx:idx,name:board.name,rect:[a[0],a[1],a[2],a[3]],head:[],dim:[],die:[],art:[],busy:[],
             selected:[],sel:{},words:[],chips:[],declared:{},order:{},inks:{},flat:{},alias:{},warnings:[],
             leaves:[],choices:[],roots:[],images:0,used:{},backgrounds:{},jobs:[],onlyImages:false,knockout:true};
         var i,q=doc.selection;
@@ -371,7 +386,7 @@
         indexSpots(s);
         for(i=0;i<doc.layers.length;i++)rootWalk(s,doc.layers[i],"","",true);
         inferHeader(s);
-        s.focus=s.cut||s.box.art||s.rect;
+        s.focus=s.cut||itemBounds(s.art)||s.rect;
         for(i=0;i<s.head.length;i++) headerWalk(s,s.head[i].x);
         headerInfo(s);
         for(i=0;i<s.art.length;i++){
@@ -689,10 +704,21 @@
         var f=layer.pathItems.rectangle(y,x,z,z); f.stroked=false; f.filled=true; f.fillColor=paint;
     }
     function layout(s,jobs) {
-        var head=s.useHead?s.box.head:null,b=s.rect,top=s.focus[1];
-        if(s.box.art)top=Math.max(top,s.box.art[1]);
-        var end=head?head[3]:b[1], start=s.useDim?Math.max(s.box.dim[1],top):top;
-        var space=end-start, cols=Math.min(3,Math.max(1,Math.floor((w(b)-16)/124)));
+        var b=s.rect,art=itemBounds(s.art),head=null,dimensions=null;
+        if(!validBounds(b) || w(b)<=0 || h(b)<=0)
+            fail("Не удалось определить границы исходной монтажной области. Выберите её заново.");
+        if(!validBounds(s.focus))s.focus=art||b;
+        if(s.useHead)head=itemBounds(s.head);
+        if(s.useDim)dimensions=itemBounds(s.dim);
+        s.useHead=!!head;
+        s.useDim=!!dimensions;
+        s.useDie=!!(s.useDie && itemBounds(s.die));
+
+        var limit=b[1],start=s.focus[1];
+        if(head)limit=head[3];
+        if(art)start=Math.max(start,art[1]);
+        if(dimensions)start=Math.max(start,dimensions[1]);
+        var space=limit-start, cols=Math.min(3,Math.max(1,Math.floor((w(b)-16)/124)));
         var rows=Math.ceil(jobs.length/cols);
         var extra=0,y=start+Math.min(15.5,space*0.48);
         if(!head){ extra=38+rows*16; y=b[1]+extra-14; }
@@ -857,6 +883,7 @@
     function tick(p,index,msg) { try{p.text.text=msg;p.bar.value=index;p.win.update();}catch(_){} }
     function stopProgress(p) {try{p.win.close();}catch(_){}}
     function assemble(s,jobs) {
+        lastContext="Расчёт места для заголовка и легенды";
         var start=doc.artboards.length,tx={start:start,spots:[],layer:null}, i,j,info=layout(s,jobs),ol=doc.activeLayer;
         var view=doc.artboards.getActiveArtboardIndex(),progress=makeProgress(TITLE,jobs.length+1),done=false;
         try{
@@ -1070,7 +1097,7 @@
         s.jobs.sort(jobsort);
     }
     function dialog(s) {
-        var win=new Window("dialog",TITLE+"   /   1.0.1");
+        var win=new Window("dialog",TITLE+"   /   1.0.2");
         win.orientation="column";win.alignChildren="fill";win.margins=15;win.spacing=9;
         var src=row(win),labels=[],i;
         for(i=0;i<doc.artboards.length;i++)labels.push((i+1)+"   "+doc.artboards[i].name);
@@ -1151,7 +1178,9 @@
         ab.onChange=function(){if(this.selection && this.selection.index!==s.idx){result={idx:this.selection.index};win.close(2);}};
         go.onClick=function(){
             if(!go.enabled)return;
-            s.useHead=head.value;s.useDie=die.value;s.useDim=dim.value;
+            s.useHead=head.enabled && head.value;
+            s.useDie=die.enabled && die.value;
+            s.useDim=dim.enabled && dim.value;
             s.knockout=ko.value;s.remember=remember.value;
             result={run:true};win.close(1);
         };
