@@ -1,5 +1,5 @@
 ﻿#target illustrator
-/* Label Plates 1.0.2 | Разбор этикетки | Adobe Illustrator, ExtendScript ES3
+/* Label Plates 1.0.3 | Разбор этикетки | Adobe Illustrator, ExtendScript ES3
    Local only. Never saves the document. Source artwork is read, not repainted.
    The 8244 mask profile records geometry relative to the label cut, in points. */
 (function () {
@@ -21,12 +21,12 @@
         var a=key(s);
         if (/^(шапка|легенда|header|legend|штамп|таблицасоглас)/.test(a)) return "head";
         if (/^(размеры|размерэтикетки|размерность|dimensions?|sizes?$)/.test(a)) return "dim";
-        if (/^(лин[иеыя]ярез|линиирез|рез$|высеч|выруб|контуррез|контурвысеч|cut$|cutcontour|dieline|knife)/.test(a)) return "die";
+        if (/^(лин[иеыя]ярез|линиирез|рез$|высеч|выруб|контуррез|контурвысеч|контурвыруб|линиявысеч|линияобрез|cut$|cutline|cutcontour|dieline|diecut|knife)/.test(a)) return "die";
         if (/^(банка|флакон|бутылка|рендер|продуктиэтикетка|мокап|mockup|bottle|продукт$|визуализация|разборэтикетки)/.test(a)) return "skip";
         return "";
     }
     function isGuide(s) {
-        return role(s)==="die" || /^(чз|границычз|честныйзнак|датирование|регистрация|registration|приводка|размеры|биговка|техконтур|сгиб)$/.test(key(s));
+        return role(s)==="die" || /^(чз|границычз|честныйзнак|датирование|регистрация|registration|приводка|размеры|биговка|техконтур|техметка|сгиб)$/.test(key(s));
     }
     function finish(s) {
         var a=key(s);
@@ -160,20 +160,55 @@
         if(x.typename==="GroupItem" && x.pageItems.length===1 && x.pageItems[0].typename==="GroupItem") return effective(x.pageItems[0]);
         return bounds(x);
     }
-    function itemRole(a,base,b,s) {
-        if(base) return base;
-        var r=role(val(a,"name",""));
-        if(r) return r;
-        var p=pathOf(a),paint=p ? (p.stroked?p.strokeColor:p.filled?p.fillColor:null):null;
-        if(paint && paint.typename==="SpotColor" && role(paint.spot.name)==="die") return "die";
-        if(a.typename==="TextFrame" && cy(b)>s.rect[1]-0.29*h(s.rect)){
-            var line=clean(a.contents);
-            if(/^(?:цвета|краски|печать|отделка|pantone|пантон|black\s?\d|cmyk|смук|размер этикетки|софт[\s-]?тач)/i.test(line)||finish(line)) return "head";
+    // Inspect nested artwork before deciding which objects belong to an ink.
+    // A clipped image is a single object for this spatial pass.
+    function dimensionText(x) {
+        return x.typename==="TextFrame" && /^\d+(?:[.,]\d+)?\s*(?:мм|mm|см|cm)\.?$/i.test(clean(x.contents));
+    }
+    function green(c) {
+        if(!c)return false;
+        if(c.typename==="SpotColor")c=val(c.spot,"color",null);
+        if(!c)return false;
+        return c.typename==="RGBColor" ? c.green>c.red+30 && c.green>c.blue+45 :
+            c.typename==="CMYKColor" && c.cyan>18 && c.magenta<25 && c.yellow>55 && c.black<30;
+    }
+    function inspectEntry(s,x,b,layer,base) {
+        var hint=base||role(val(x,"name","")),a={x:x,b:b,layer:layer,hint:hint},i,p,paint,child;
+        if(!b || x.hidden || val(x,"guides",false) || hint==="skip"){a.ignore=true;return a;}
+        if(hint==="head" || hint==="dim")return a;
+        if(x.typename==="GroupItem" && !x.clipped){
+            a.kids=[];
+            var items=x.pageItems;
+            for(i=0;i<items.length;i++){
+                child=items[i];
+                a.kids.push(inspectEntry(s,child,effective(child),layer,hint));
+            }
+        }else{
+            if(!hint && dimensionText(x))a.measure=true;
+            p=pathOf(x);
+            if(p && !p.clipping){
+                paint=p.stroked?p.strokeColor:p.filled?p.fillColor:null;
+                if(paint && paint.typename==="SpotColor" && role(paint.spot.name)==="die")a.hint="die";
+                // An unnamed outline can be a process stroke or an expanded green ring.
+                if(!a.hint && (p.stroked && !p.filled || x.typename==="CompoundPathItem" && green(paint))){
+                    if(green(paint) || (paint && paint.typename==="SpotColor" && isGuide(paint.spot.name)))
+                        a.outline=true;
+                }
+            }
+            if(p && p.stroked && !p.filled && !p.clipping && !a.hint)a.frame=true;
+            s.parts.push(a);
         }
-        return "art";
+        if((a.hint==="die" || a.outline) && w(b)>0 && h(b)>0 && inside(b,s.rect)){
+            var area=w(b)*h(b),size=w(s.rect)*h(s.rect),priority=a.outline?1:a.kids?2:3;
+            if(area>=size*0.025 && area<size*0.99 &&
+                (!s.cut || priority>s.cutPriority || (priority===s.cutPriority && area>w(s.cut)*h(s.cut)))){
+                s.cut=b;s.cutPriority=priority;
+            }
+        }
+        return a;
     }
     function rootWalk(s,L,inherited,path,live) {
-        var r=inherited || role(L.name), v=live && L.visible, i,x,b,k,a;
+        var r=inherited || role(L.name), v=live && L.visible, i,x,b;
         var here=path ? path+" / "+L.name : L.name;
         var sub=L.layers, items=L.pageItems;
         for(i=0;i<sub.length;i++) rootWalk(s,sub[i],r,here,v);
@@ -184,15 +219,65 @@
             b=effective(x); if(!b) continue;
             s.busy.push(b);
             if(!v || r==="skip" || x.hidden || !inside(b,s.rect)) continue;
-            k=itemRole(x,r,b,s);
-            if(k==="skip") continue;
-            if(w(b)>w(s.rect)*1.3 && !clipOf(x)) {
+            if(w(b)>w(s.rect)*1.3 && !clipOf(x))
                 note(s,"Есть объект шире монтажной области. Проверьте группировку и вылеты.");
-            }
-            a={x:x,b:b,layer:here};
-            s[k].push(a);
-            if(k==="die" && (!s.cut || w(b)*h(b)>w(s.cut)*h(s.cut))) s.cut=b;
+            s.page.push(inspectEntry(s,x,b,here,r));
         }
+    }
+    // A swatch may have an arbitrary name and a Lab preview. Check the physical
+    // dimension above the frame before treating such a stroke as a cutting line.
+    function measuredFrame(s) {
+        if(s.cut && s.cutPriority>1)return;
+        var i,j,a,b,mmText,size,c,delta,best=1e6;
+        for(i=0;i<s.parts.length;i++){
+            a=s.parts[i];
+            if(!a.measure || w(a.b)<h(a.b))continue;
+            mmText=clean(a.x.contents).replace(",",".");
+            size=parseFloat(mmText)*MM*(/(см|cm)/i.test(mmText)?10:1);
+            for(j=0;j<s.parts.length;j++){
+                c=s.parts[j];if(!c.frame)continue;
+                b=c.b;
+                if(Math.abs(w(b)-size)>3.5 || h(b)<10 || Math.abs(cx(b)-cx(a.b))>w(b)*0.25)continue;
+                delta=a.b[3]-b[1];
+                if(delta>=-1 && delta<=30 && delta<best){
+                    best=delta;s.cut=b;c.outline=true;
+                }
+            }
+        }
+    }
+    // Without a cut path, look for a blank band below the legend or above a dimension.
+    function headerBoundary(s) {
+        var b=s.rect,i,a,top=b[1],high=top,split=null,gap=0,marker=false;
+        var parts=s.parts.slice(0);
+        parts.sort(function(x,y){return y.b[1]-x.b[1];});
+        for(i=0;i<parts.length;i++){
+            a=parts[i];
+            if(a.b[1]<top-h(b)*0.63)break;
+            if(high-a.b[1]>Math.max(gap,10,h(b)*0.028) && marker){
+                split=(high+a.b[1])/2;gap=high-a.b[1];
+            }
+            if(a.measure && w(a.b)>h(a.b) && a.b[1]<top-h(b)*0.2)return a.b[1]+1;
+            if(a.x.typename==="TextFrame" && /^(?:цвета|краски|печать|отделка|pantone|пантон|pms |black\s*\d|cmyk|смик|размер этикетки|софт[\s-]?тач)/i.test(clean(a.x.contents)))marker=true;
+            high=Math.min(high,a.b[3]);
+        }
+        return split;
+    }
+    function classify(s,a) {
+        if(a.ignore)return;
+        var b=a.b,k=a.hint,i;
+        if(a.measure && (!s.cut || !inside(b,s.cut)))k="dim";
+        if(!k && a.kids){
+            // Even a single parent may contain a header, dimensions, a cut and the inks.
+            for(i=0;i<a.kids.length;i++)classify(s,a.kids[i]);
+            return;
+        }
+        if(s.cut && !hit(b,s.cut,0.1)){
+            // Includes table borders, outlined lettering, SKU, swatches and side notes.
+            if(k!=="dim")k=b[3]>=s.cut[1]?"head":"outside";
+        }else if(!k && s.cut && a.outline && nearBox(b,s.cut,1))k="die";
+        else if(!k && !s.cut && s.split!==null && b[3]>=s.split)k="head";
+        if(k){a.fixed=true;s[k].push(a);return;}
+        s.art.push(a);
     }
     function labelKey(line) {
         return clean(line).replace(/^[\u2022\-\d]+[.)]\s*/,"").replace(/^(цвета?|краски?|печать|отделка|слои|технологии)\s*[:=]\s*/i,"");
@@ -291,10 +376,11 @@
         for(var i=0;i<s.selected.length;i++) if(s.selected[i]===x) return true;
         return false;
     }
-    function tree(s,x,layer,chosen,clip,hidden) {
+    function tree(s,x,layer,chosen,clip,hidden,entry) {
         var t=x.typename, b=effective(x), name=clean(val(x,"name","")),p,i,g,k,child;
         var n={x:x,type:t,b:b,layer:layer,name:name,ids:{},children:[],uid:val(x,"uuid",""),sel:chosen||selected(x,s)};
-        if(hidden||x.hidden||!b||val(x,"guides",false)){n.skip=true;return n;}
+        if(entry && entry.fixed){n.fixed=true;return n;}
+        if((entry && entry.ignore)||hidden||x.hidden||!b||val(x,"guides",false)){n.skip=true;return n;}
         if(t==="GroupItem"){
             g=clipOf(x);
             n.clip=!!g;
@@ -303,7 +389,7 @@
             var list=x.pageItems, next=layer+(name ? " / "+name : "");
             for(i=0;i<list.length;i++){
                 var ch=list[i], isClip=!!(g && (ch===g || val(pathOf(ch),"clipping",false)));
-                child=tree(s,ch,next,n.sel,isClip,false);
+                child=tree(s,ch,next,n.sel,isClip,false,entry && entry.kids ? entry.kids[i] : null);
                 if (isClip)clipLeaf=child;
                 if (child.image && child.sel)chosenPhoto=true;
                 n.children.push(child);
@@ -345,22 +431,6 @@
         if(n.raster) s.images++;
         return n;
     }
-    function inferHeader(s) {
-        if(!s.cut || s.head.length || !s.art.length) return;
-        function aboveLabel(x) {
-            if(x.typename==="TextFrame")return /^(цвета|краски|печать|отделка|pantone|пантон|pms |black\s*\d|cmyk|смик|размер этикетки|софт[\s-]?тач)/i.test(clean(x.contents));
-            if(x.typename==="GroupItem")for(var k=0;k<x.pageItems.length;k++) if(aboveLabel(x.pageItems[k]))return true;
-            return false;
-        }
-        var rest=[],i,a;
-        for(i=0;i<s.art.length;i++){
-            a=s.art[i];
-            if(a.b[3]>s.cut[1]+15 && aboveLabel(a.x)){
-                s.head.push(a);
-            } else {rest.push(a);}
-        }
-        s.art=rest;
-    }
     function validBounds(b) {
         if(!b || b.length!==4)return false;
         for(var i=0;i<4;i++)if(typeof b[i]!=="number" || !isFinite(b[i]))return false;
@@ -378,26 +448,27 @@
     }
     function scan(idx) {
         var board=doc.artboards[idx],a=board.artboardRect;
-        var s={idx:idx,name:board.name,rect:[a[0],a[1],a[2],a[3]],head:[],dim:[],die:[],art:[],busy:[],
+        var s={idx:idx,name:board.name,rect:[a[0],a[1],a[2],a[3]],head:[],dim:[],die:[],outside:[],art:[],busy:[],page:[],parts:[],
             selected:[],sel:{},words:[],chips:[],declared:{},order:{},inks:{},flat:{},alias:{},warnings:[],
             leaves:[],choices:[],roots:[],images:0,used:{},backgrounds:{},jobs:[],onlyImages:false,knockout:true};
         var i,q=doc.selection;
         if(q && !q.typename)for(i=0;i<q.length;i++){s.selected.push(q[i]);s.sel["$"+val(q[i],"uuid","")]=true;}
         indexSpots(s);
         for(i=0;i<doc.layers.length;i++)rootWalk(s,doc.layers[i],"","",true);
-        inferHeader(s);
+        measuredFrame(s);
+        s.split=s.cut?null:headerBoundary(s);
+        for(i=0;i<s.page.length;i++)classify(s,s.page[i]);
         s.focus=s.cut||itemBounds(s.art)||s.rect;
         for(i=0;i<s.head.length;i++) headerWalk(s,s.head[i].x);
         headerInfo(s);
-        for(i=0;i<s.art.length;i++){
-            lastContext="Объект слоя «"+s.art[i].layer+"»";
-            s.roots.push(tree(s,s.art[i].x,s.art[i].layer,false,false,false));
+        for(i=0;i<s.page.length;i++){
+            var entry=s.page[i];
+            lastContext="Объект слоя «"+entry.layer+"»";
+            s.roots.push(tree(s,entry.x,entry.layer,false,false,false,entry));
         }
         lastContext="";
         s.preset=profile8244(s);
         buildJobs(s);
-        s.useHead=!!s.head.length;
-        s.useDim=!!s.dim.length; s.useDie=!!s.die.length;
         return s;
     }
 
@@ -504,6 +575,7 @@
     }
     function plan(n,s,j) {
         var m={n:n,take:false},i,c;
+        if(n.fixed){m.take=true;return m;}
         if(n.skip) return m;
         if(n.type==="GroupItem"){
             m.kids=[];
@@ -614,6 +686,7 @@
     function separateItem(copy,m,j) {
         var n=m.n,i,c,p,x,items;
         if(copy.typename!==n.type) fail("Не совпала структура группы. Сборка остановлена.");
+        if(n.fixed)return;
         if(copy.locked)copy.locked=false;
         if(!m.take){
             if(n.clipPath) uninkClip(copy);
@@ -672,9 +745,6 @@
         }
         if(!total)fail("Для «"+j.title+"» не найдено видимых объектов.");
     }
-    function copyService(arr,layer,dx,dy) {
-        for(var i=0;i<arr.length;i++)duplicateAt(arr[i].x,layer,dx,dy);
-    }
     function inkFor(j,tx) {
         var ink=j.ink;
         if(ink.sp) return spotPaint(ink.sp);
@@ -700,54 +770,68 @@
         t.left=x-(centered?t.width/2:0); t.top=y+t.height/2;
         return t;
     }
-    function square(layer,x,y,z,paint) {
-        var f=layer.pathItems.rectangle(y,x,z,z); f.stroked=false; f.filled=true; f.fillColor=paint;
-    }
-    function layout(s,jobs) {
-        var b=s.rect,art=itemBounds(s.art),head=null,dimensions=null;
+    function layout(s) {
+        var b=s.rect,art=itemBounds(s.art),top,dim=itemBounds(s.dim);
         if(!validBounds(b) || w(b)<=0 || h(b)<=0)
             fail("Не удалось определить границы исходной монтажной области. Выберите её заново.");
         if(!validBounds(s.focus))s.focus=art||b;
-        if(s.useHead)head=itemBounds(s.head);
-        if(s.useDim)dimensions=itemBounds(s.dim);
-        s.useHead=!!head;
-        s.useDim=!!dimensions;
-        s.useDie=!!(s.useDie && itemBounds(s.die));
-
-        var limit=b[1],start=s.focus[1];
-        if(head)limit=head[3];
-        if(art)start=Math.max(start,art[1]);
-        if(dimensions)start=Math.max(start,dimensions[1]);
-        var space=limit-start, cols=Math.min(3,Math.max(1,Math.floor((w(b)-16)/124)));
-        var rows=Math.ceil(jobs.length/cols);
-        var extra=0,y=start+Math.min(15.5,space*0.48);
-        if(!head){ extra=38+rows*16; y=b[1]+extra-14; }
-        else if(space<24){extra=30;y=b[1]+15;}
-        return {width:w(b),height:h(b)+extra,extra:extra,cols:cols,rows:rows,ty:y,head:!!head};
+        top=s.focus[1];
+        if(art)top=Math.max(top,art[1]);
+        if(dim)top=Math.max(top,dim[1]);
+        // In the supplied layout the caption is 15.5 pt above the size annotation.
+        return {width:w(b),height:h(b),ty:top+15.5,base:s.focus[1],cx:cx(s.focus)};
     }
-    function legend(s,jobs,j,layer,rc,dx,dy,info) {
-        var y=info.ty+dy, width=w(rc),center=cx(s.focus)+dx;
-        var maxWidth=Math.min(width-12,2*(center-rc[0])-8,2*(rc[2]-center)-8);
-        if(!info.head || maxWidth<88){center=cx(rc);maxWidth=width-12;}
-        var title=labelText(layer,j.title,center,y,12,maxWidth,true);
-        title.name="Название • "+j.title;
-        if(info.head)return title;
-        var colw=(width-12)/info.cols;
-        for(var i=0;i<jobs.length;i++){
-            var x=rc[0]+7+(i%info.cols)*colw, yt=y-15-Math.floor(i/info.cols)*16, a=jobs[i], p=a.paint;
-            if(a.id===PROCESS){
-                square(layer,x,yt,4,cmyk(100,0,0,0)); square(layer,x+4,yt,4,cmyk(0,100,0,0));
-                square(layer,x,yt-4,4,cmyk(0,0,100,0)); square(layer,x+4,yt-4,4,cmyk(0,0,0,100));
-            } else square(layer,x,yt,8,p);
-            labelText(layer,a.title,x+12,yt-4,8.5,colw-18,false);
-            if(a===j) square(layer,x-3,yt,1.8,cmyk(0,0,0,100));
+    function captionSlot(s,info,width,height) {
+        var lo=info.base+height/2+1,hi=s.rect[1]-height/2-1;
+        var blocks=[s.head,s.dim,s.outside,s.art],a,b,i,k,up,down,closest=null;
+        if(hi<lo)return null;
+        var slots=[[lo,hi]],next,l,r;
+        for(k=0;k<blocks.length;k++){
+            a=blocks[k]||[];
+            for(i=0;i<a.length;i++){
+                b=a[i].b;
+                if(!validBounds(b) || b[1]<=info.base || b[2]<info.cx-width/2-1 || b[0]>info.cx+width/2+1)continue;
+                up=b[1]+height/2+1;down=b[3]-height/2-1;
+                // Never jump over the header into the top margin.
+                if(k===0)up=hi+1;
+                next=[];
+                for(var j=0;j<slots.length;j++){
+                    l=slots[j][0];r=slots[j][1];
+                    if(l<=down)next.push([l,Math.min(r,down)]);
+                    if(r>=up)next.push([Math.max(l,up),r]);
+                }
+                slots=next;
+                if(!slots.length)return null;
+            }
         }
-        return title;
+        for(i=0;i<slots.length;i++){
+            var y=Math.max(slots[i][0],Math.min(slots[i][1],info.ty));
+            if(closest===null || Math.abs(y-info.ty)<Math.abs(closest-info.ty))closest=y;
+        }
+        return closest;
+    }
+    function addCaption(s,j,layer,dx,dy,info) {
+        var maxWidth=2*Math.min(info.cx-s.rect[0],s.rect[2]-info.cx)-4;
+        var x=info.cx+dx,t=labelText(layer,j.title,x,info.ty+dy,12,Math.max(1,maxWidth),true);
+        var y=captionSlot(s,info,t.width,t.height);
+        for(var size=11;y===null && size>=7;size--){
+            if(t.textRange.characterAttributes.size<=size)continue;
+            t.textRange.characterAttributes.size=size;
+            y=captionSlot(s,info,t.width,t.height);
+        }
+        if(y===null || maxWidth<1){
+            t.remove();
+            note(s,"Для подписи «"+j.title+"» нет места над этикеткой. Название сохранено в имени области.");
+            return null;
+        }
+        t.left=x-t.width/2;t.top=y+dy+t.height/2;
+        t.name="Название • "+j.title;
+        return t;
     }
 
     function recordKey(s) {return MARK+s.idx+"|"+encodeURIComponent(s.name)+"|";}
     function pack(s) {
-        var str=recordKey(s)+[s.onlyImages?1:0,s.knockout?1:0,s.useHead?1:0,s.useDim?1:0,s.useDie?1:0].join(""),i,j,k,n,m;
+        var str=recordKey(s)+[s.onlyImages?1:0,s.knockout?1:0,1,1,1].join(""),i,j,k,n,m;
         for(i=0;i<s.jobs.length;i++){
             j=s.jobs[i]; m=[];
             if(j.kind && j.edited){
@@ -769,7 +853,7 @@
             L=doc.layers[i];
             if(L.name.indexOf(TITLE+" • ")!==0)continue;
             for(var k=0;k<L.layers.length;k++){
-                if(!/^(Шапка макета|Легенда)$/.test(L.layers[k].name))continue;
+                if(!/^(Шапка макета|Легенда|Названия красок)$/.test(L.layers[k].name))continue;
                 G=L.layers[k].textFrames;
                 for(j=0;j<G.length;j++){
                     if(val(G[j],"name","").indexOf("Название • ")!==0)continue;
@@ -787,8 +871,7 @@
         for(i=0;i<s.choices.length;i++)d["$"+s.choices[i].uid]=s.choices[i];
         for(i=0;i<s.jobs.length;i++)map[s.jobs[i].id]=s.jobs[i];
         s.onlyImages=k.charAt(0)==="1"; s.knockout=k.charAt(1)==="1";
-        s.useHead=!!s.head.length && k.charAt(2)==="1";
-        s.useDim=!!s.dim.length && k.charAt(3)==="1"; s.useDie=!!s.die.length && k.charAt(4)==="1";
+        // Older files stored optional template flags. Always preserve the master.
         for(i=1;i<a.length;i++){
             b=a[i].split("~"); if(b.length!==6)continue;
             id=decodeURIComponent(b[0]);j=map[id];t=decodeURIComponent(b[3]);
@@ -837,18 +920,18 @@
     }
     function place(s,jobs,info,tx) {
         var W=info.width,H=info.height,wstep=W+GAP,hstep=H+GAP,src=s.rect, names=safeNames();
-        var cropAbove=info.extra, candidates=[],i,a,j,r,c,b,ok,x,y,rects,ab,last="";
+        var candidates=[],i,a,j,r,c,b,ok,x,y,rects,ab,last="";
         var n=jobs.length,cols=Math.min(n,8),lower=src[3],top=src[1],left=src[0];
         for(i=0;i<tx.start;i++) {
             a=doc.artboards[i].artboardRect; lower=Math.min(lower,a[3]); top=Math.max(top,a[1]); left=Math.min(left,a[0]);
         }
-        candidates.push([src[2]+GAP,src[1]+cropAbove,cols]);
+        candidates.push([src[2]+GAP,src[1],cols]);
         for(i=0;i<4;i++){
             var col=i===0?cols:Math.max(1,Math.floor(cols/(i+1)));
             if(i>0&&col===cols)continue;
             for(j=0;j<4;j++)candidates.push([src[0],src[3]-GAP-j*hstep,col]);
             candidates.push([src[0],lower-GAP,col],[left,lower-GAP,col],[src[0],top+Math.ceil(n/col)*hstep,col],
-                [src[0]-col*wstep,src[1]+cropAbove,col]);
+                [src[0]-col*wstep,src[1],col]);
             if(col===1)break;
         }
         for(i=0;i<candidates.length;i++){
@@ -883,31 +966,27 @@
     function tick(p,index,msg) { try{p.text.text=msg;p.bar.value=index;p.win.update();}catch(_){} }
     function stopProgress(p) {try{p.win.close();}catch(_){}}
     function assemble(s,jobs) {
-        lastContext="Расчёт места для заголовка и легенды";
-        var start=doc.artboards.length,tx={start:start,spots:[],layer:null}, i,j,info=layout(s,jobs),ol=doc.activeLayer;
+        lastContext="Расчёт места для названия краски";
+        var start=doc.artboards.length,tx={start:start,spots:[],layer:null}, i,j,info=layout(s),ol=doc.activeLayer;
         var view=doc.artboards.getActiveArtboardIndex(),progress=makeProgress(TITLE,jobs.length+1),done=false;
         try{
             lastContext="Размещение монтажных областей";
             var dest=place(s,jobs,info,tx);
             var parent=tx.layer=newLayer(doc,TITLE+" • "+s.name+" • "+(start+1)+"–"+(start+jobs.length));
-            var die=s.useDie?newLayer(parent,"Линия реза"):null, layers=[];
+            var layers=[];
             for(i=jobs.length-1;i>=0;i--){
                 j=jobs[i];lastContext="Краска «"+j.title+"»";j.paint=inkFor(j,tx);
                 layers[i]=newLayer(parent,("0"+(i+1)).slice(-2)+"  "+j.title);
             }
-            var dim=s.useDim?newLayer(parent,"Размеры этикетки"):null;
-            var stamp=null,head=newLayer(parent,s.useHead?"Шапка макета":"Легенда");
+            var stamp=null,head=newLayer(parent,"Названия красок");
             for(i=0;i<jobs.length;i++){
-                j=jobs[i];var r=dest[i],dx=r[0]-s.rect[0],dy=r[3]-s.rect[3];
+                j=jobs[i];var r=dest[i],dx=r[0]-s.rect[0],dy=r[1]-s.rect[1];
                 tick(progress,i+1,(i+1)+" / "+jobs.length+"      "+j.title);
                 lastContext="Разбор «"+j.title+"»";
                 doArt(s,j,layers[i],dx,dy);
-                lastContext="Копирование шапки и размеров для «"+j.title+"»";
-                if(die)copyService(s.die,die,dx,dy);
-                if(dim)copyService(s.dim,dim,dx,dy);
-                if(s.useHead)copyService(s.head,head,dx,dy);
-                var caption=legend(s,jobs,j,head,r,dx,dy,info);
-                if(!i)stamp=caption;
+                lastContext="Подпись «"+j.title+"»";
+                var caption=addCaption(s,j,head,dx,dy,info);
+                if(!stamp)stamp=caption;
             }
             if(stamp){
                 try{
@@ -1097,7 +1176,7 @@
         s.jobs.sort(jobsort);
     }
     function dialog(s) {
-        var win=new Window("dialog",TITLE+"   /   1.0.2");
+        var win=new Window("dialog",TITLE+"   /   1.0.3");
         win.orientation="column";win.alignChildren="fill";win.margins=15;win.spacing=9;
         var src=row(win),labels=[],i;
         for(i=0;i<doc.artboards.length;i++)labels.push((i+1)+"   "+doc.artboards[i].name);
@@ -1136,9 +1215,7 @@
         add.enabled=!!s.choices.length;
         var opts=win.add("panel",undefined,"Оформление");opts.margins=[12,15,12,10];opts.alignChildren="fill";
         var line=row(opts);
-        var head=check(line,"Шапка из макета",s.useHead),dim=check(line,"Размеры",s.useDim),die=check(line,"Линия реза",s.useDie);
-        head.enabled=!!s.head.length;dim.enabled=!!s.dim.length;die.enabled=!!s.die.length;
-        head.helpTip="Если снять галочку, над этикеткой будет новая легенда только с выбранными красками.";
+        st(line,"Копия 1:1   ·   Шапка, размеры и контур сохраняются",382);
         line.spacing=18;
         var remember=check(line,"Запомнить выбор в AI",true);
         line=row(opts);line.spacing=16;
@@ -1147,7 +1224,7 @@
         photo.onClick=function(){s.onlyImages=this.value;display();};
         var msg=multi(win,"",630,36),foot=row(win);
         var help=btn(foot,"Справка",102,function(){
-            alert("«Этикетка» — исходная монтажная область.\n\nСлои «Шапка макета», «Размеры этикетки» и «Линия реза» копируются целиком в пределах исходной области. Снимите галочку шапки для новой легенды.\n\nДля выборочного покрытия нажмите «Объекты…». Поиск принимает часть текста, цвет, слой или размер. Для фото укажите контур маски. Можно заранее выделить элементы в Illustrator.\n\nВ таблице показано число объектов. Первый экземпляр макета не меняется. Каждый запуск добавляет новый комплект.\n\nПодписи и шапка остаются цветными. Проверьте связи, шрифты, выворотки и наложения.",TITLE);
+            alert("«Этикетка» — исходная монтажная область.\n\nНовые области повторяют размер исходной. Скрипт сохраняет оформление за пределами реза и сам контур. Над этикеткой появится название краски.\n\nДля выборочного покрытия нажмите «Объекты…». Поиск принимает часть текста, цвет, слой или размер. Для фото укажите контур маски. Можно заранее выделить элементы в Illustrator.\n\nВ таблице показано число объектов. Первый экземпляр макета не меняется. Каждый запуск добавляет новый комплект.\n\nШапка остаётся цветной. Проверьте связи, шрифты, выворотки и наложения.",TITLE);
         });
         var warn=btn(foot,"Проверка",123,function(){alert(s.warnings.join("\n\n")||"Предупреждений при анализе нет.",TITLE);});
         warn.enabled=s.warnings.length>0;
@@ -1172,15 +1249,11 @@
             if(!a.length)reason="Отметьте хотя бы одну краску или маску.";
             go.text="Собрать   ·   "+a.length;go.enabled=ready;
             msg.text=(reason || "Новые области будут добавлены справа или ниже. Исходные области сохранятся.")+"\n"+
-                (s.warnings.length?"Проверка ("+s.warnings.length+")    "+truncateText(s.warnings[0],76):head.value?"Шапка и подписи останутся цветными.":"Над этикеткой появится легенда выбранных красок.");
+                (s.warnings.length?"Проверка ("+s.warnings.length+")    "+truncateText(s.warnings[0],76):"Название краски появится над этикеткой. Размер области не изменится.");
         }
-        head.onClick=display;
         ab.onChange=function(){if(this.selection && this.selection.index!==s.idx){result={idx:this.selection.index};win.close(2);}};
         go.onClick=function(){
             if(!go.enabled)return;
-            s.useHead=head.enabled && head.value;
-            s.useDie=die.enabled && die.value;
-            s.useDim=dim.enabled && dim.value;
             s.knockout=ko.value;s.remember=remember.value;
             result={run:true};win.close(1);
         };
