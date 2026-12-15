@@ -1,5 +1,5 @@
 ﻿#target illustrator
-/* Label Plates 1.0.4 | Разбор этикетки | Adobe Illustrator, ExtendScript ES3
+/* Label Plates 1.1.0 | Разбор этикетки | Adobe Illustrator, ExtendScript ES3
    Local only. Never saves the document. Source artwork is read, not repainted.
    The 8244 mask profile records geometry relative to the label cut, in points. */
 (function () {
@@ -1178,121 +1178,335 @@
     function thumbnail(s) {
         if(s.tried)return s.img;
         s.tried=true;
-        var b=s.focus;
-        try{
+        var b=s.focus,longSide=Math.max(w(b),h(b),1),res=Math.min(900,72*2600/longSide);
+        for(var i=0;i<2 && !s.img;i++)try{
             var f=new File(Folder.temp.fsName+"/LabelPlates_"+(new Date().getTime())+"_"+Math.floor(Math.random()*1000000)+".png");
             var o=new ImageCaptureOptions();
-            o.resolution=Math.min(300,Math.max(72,72*700/Math.max(w(b),h(b))));
-            o.antiAliasing=true; o.transparency=false;
+            o.resolution=Math.max(72,i?Math.min(300,72*950/longSide):res);
+            o.antiAliasing=true;o.transparency=false;
             tempFiles.push(f);doc.imageCapture(f,b,o);
-            if(f.exists) s.img=ScriptUI.newImage(f);
+            if(f.exists)s.img=ScriptUI.newImage(f);
         }catch(_){}
         return s.img;
     }
-    function drawSelection(q,s,picks,focus,img) {
-        var g=q.graphics,W=q.size.width,H=q.size.height,b=s.focus;
-        var scale=Math.min((W-14)/Math.max(w(b),1),(H-14)/Math.max(h(b),1)),
-            x0=(W-w(b)*scale)/2,y0=(H-h(b)*scale)/2;
+    function limitTo(x,lo,hi){return Math.max(lo,Math.min(x,hi));}
+    // Offsets and mouse positions are in panel pixels. Illustrator Y runs upwards.
+    function maskView(b,W,H,view){
+        var fit=Math.min((W-14)/Math.max(w(b),1),(H-14)/Math.max(h(b),1));
+        var scale=fit*view.zoom,dw=w(b)*scale,dh=h(b)*scale;
+        var mx=Math.max(0,(dw-W+14)/2),my=Math.max(0,(dh-H+14)/2);
+        view.x=limitTo(view.x,-mx,mx);view.y=limitTo(view.y,-my,my);
+        return {b:b,W:W,H:H,fit:fit,scale:scale,dw:dw,dh:dh,x:(W-dw)/2+view.x,y:(H-dh)/2+view.y};
+    }
+    function maskPoint(m,x,y){
+        return [m.b[0]+(x-m.x)/m.scale,m.b[1]-(y-m.y)/m.scale];
+    }
+    function maskZoom(v,m,level,x,y){
+        var next=limitTo(level,1,16),k=next/v.zoom;
+        v.x=v.x*k+(x-m.W/2)*(1-k);
+        v.y=v.y*k+(y-m.H/2)*(1-k);
+        v.zoom=next;
+        return maskView(m.b,m.W,m.H,v);
+    }
+    function centerMask(v,m,b,zoom){
+        if(zoom)v.zoom=limitTo(Math.min(m.W/Math.max(w(b),1),m.H/Math.max(h(b),1))*0.68/m.fit,1,16);
+        v.x=(cx(m.b)-cx(b))*m.fit*v.zoom;
+        v.y=(cy(b)-cy(m.b))*m.fit*v.zoom;
+        return maskView(m.b,m.W,m.H,v);
+    }
+    // Read path points on demand only for candidates under the pointer.
+    function maskGeometry(n){
+        if(n.geomReady)return n.geom;
+        n.geomReady=true;
+        if(n.type!=="PathItem" && n.type!=="CompoundPathItem")return null;
+        try{
+            var paths=n.type==="PathItem"?[n.x]:n.x.pathItems,lines=[],even=false,sw=0;
+            for(var i=0;i<paths.length;i++){
+                var p=paths[i],pts=p.pathPoints,len=pts.length;
+                if(!len)continue;
+                if(p.evenodd)even=true;
+                if(p.stroked)sw=Math.max(sw,p.strokeWidth/2);
+                var a=pts[0].anchor;
+                for(var j=0;j<len;j++){
+                    var from=pts[j],to=pts[(j+1)%len],c=from.rightDirection,d=to.leftDirection,b=to.anchor;
+                    var edge=j+1<len || p.closed;
+                    var steps=edge && (a[0]!==c[0]||a[1]!==c[1]||d[0]!==b[0]||d[1]!==b[1])?16:1;
+                    var x=a[0],y=a[1];
+                    for(var k=1;k<=steps;k++){
+                        var t=k/steps,r=1-t;
+                        var xx=r*r*r*a[0]+3*r*r*t*c[0]+3*r*t*t*d[0]+t*t*t*b[0];
+                        var yy=r*r*r*a[1]+3*r*r*t*c[1]+3*r*t*t*d[1]+t*t*t*b[1];
+                        lines.push([x,y,xx,yy,edge]);x=xx;y=yy;
+                    }
+                    a=b;
+                }
+            }
+            if(lines.length)n.geom={lines:lines,even:even,sw:sw};
+        }catch(_){}
+        return n.geom;
+    }
+    function maskContains(n,x,y,tol){
+        var b=n.b;
+        if(x<b[0]-tol || x>b[2]+tol || y>b[1]+tol || y<b[3]-tol)return false;
+        var geom=maskGeometry(n);
+        if(!geom)return true;
+        var winding=0,fill=!!(n.f||n.clipPath),radius=tol+geom.sw;
+        for(var i=0;i<geom.lines.length;i++){
+            var a=geom.lines[i],dx=a[2]-a[0],dy=a[3]-a[1],u=x-a[0],v=y-a[1];
+            if(a[4]||fill){
+                var k=limitTo((u*dx+v*dy)/(dx*dx+dy*dy||1),0,1);
+                var ex=u-k*dx,ey=v-k*dy;
+                if(ex*ex+ey*ey<=radius*radius)return true;
+            }
+            if(fill && (a[1]>y)!==(a[3]>y) && u<dx*v/dy)winding+=dy>0?1:-1;
+        }
+        return geom.even?winding%2!==0:winding!==0;
+    }
+    function maskHits(s,m,x,y){
+        var pt=maskPoint(m,x,y),px=pt[0],py=pt[1],b=m.b,hits=[],near=[],tol=2.5/m.scale;
+        if(px<b[0]||px>b[2]||py>b[1]||py<b[3])return hits;
+        for(var i=0;i<s.choices.length;i++){
+            var n=s.choices[i],ok=true;
+            if(!maskContains(n,px,py,tol))continue;
+            for(var p=n.owner;p && ok;p=p.owner)if(p.clip){
+                for(var j=0;j<p.children.length;j++)if(p.children[j].clipPath && !maskContains(p.children[j],px,py,0))ok=false;
+            }
+            if(!ok)continue;
+            if(maskContains(n,px,py,0))hits.push(n);else near.push(n);
+        }
+        function smaller(a,b){return w(a.b)*h(a.b)-w(b.b)*h(b.b)||a.num-b.num;}
+        return hits.sort(smaller).concat(near.sort(smaller));
+    }
+    function drawSelection(q,s,picks,focus,img,m){
+        var g=q.graphics;
         function box(bd,color,thick,fill){
-            var v=narrow(b,bd);
+            var v=narrow(m.b,bd);
             if(w(v)<0 || h(v)<0)return;
-            var x=x0+(v[0]-b[0])*scale,y=y0+(b[1]-v[1])*scale;
-            g.newPath();g.rectPath(x,y,Math.max(1,w(v)*scale),Math.max(1,h(v)*scale));
-            if(fill) g.fillPath(g.newBrush(g.BrushType.SOLID_COLOR,color));
+            var x=m.x+(v[0]-m.b[0])*m.scale,y=m.y+(m.b[1]-v[1])*m.scale;
+            g.newPath();g.rectPath(x,y,Math.max(1,w(v)*m.scale),Math.max(1,h(v)*m.scale));
+            if(fill)g.fillPath(g.newBrush(g.BrushType.SOLID_COLOR,color));
             else g.strokePath(g.newPen(g.PenType.SOLID_COLOR,color,thick));
         }
-        box(b,[1,1,1,1],1,true);
-        if(img)try{g.drawImage(img,x0,y0,w(b)*scale,h(b)*scale);}catch(_){img=null;}
-        box(b,[0.65,0.68,0.70,1],1,false);
+        g.newPath();g.rectPath(0,0,m.W,m.H);g.fillPath(g.newBrush(g.BrushType.SOLID_COLOR,[0.25,0.25,0.25,1]));
+        box(m.b,[1,1,1,1],1,true);
+        if(img)try{g.drawImage(img,m.x,m.y,m.dw,m.dh);}catch(_){img=null;}
+        box(m.b,[0.65,0.68,0.70,1],1,false);
         for(var i=0;i<s.choices.length;i++){
             var n=s.choices[i];
-            if(!img)box(n.b,[0.81,0.83,0.86,1],1,false);
-            if(picks[n.token])box(n.b,[0,0.49,0.28,1],2,false);
+            if(!img)box(n.b,[0.72,0.74,0.75,1],1,false);
+            if(picks[n.token]){
+                box(n.b,[0,0.56,0.29,1],3,false);
+            }
         }
-        if(focus)box(focus.b,[0.9,0.07,0.33,1],2.5,false);
+        if(focus)box(focus.b,[0.92,0.06,0.32,1],1.5,false);
     }
-    function picker(s,j) {
-        var picks=dictCopy(j.marks),initial=dictCopy(j.auto),focus=null,img=thumbnail(s),changed=!!j.edited;
-        var u=new Window("dialog","Маска  /  "+j.title);
-        u.orientation="column";u.alignChildren="fill";u.margins=15;u.spacing=10;
-        st(u,"Отметьте объекты для «"+truncateText(j.title,48)+"». Кнопка справа от строки показывает объект на схеме.");
-        var main=row(u);main.alignChildren=["left","top"];main.spacing=16;
-        var left=col(main),right=col(main),tools=row(left); st(tools,"Поиск");
-        var search=fixed(tools.add("edittext",undefined,""),242,25),only=check(tools,"Отмеченные",false);
-        search.helpTip="Часть текста, имя слоя, название краски или размер";
-        var list=col(left);list.spacing=2;
-        var filtered=[],page=0,size=9,rows=[],i;
-        for(i=0;i<s.choices.length;i++) if(!s.choices[i].desc)describe(s.choices[i],s);
-        var ordered=s.choices.slice(0);
-        ordered.sort(function(a,b){
-            var x=(a.sel?0:picks[a.token]?1:a.friendly?2:3),y=(b.sel?0:picks[b.token]?1:b.friendly?2:3);
-            return x-y || (b.b[1]-a.b[1]) || (a.b[0]-b.b[0]) || a.num-b.num;
-        });
-        function oneLine() {
-            var a=row(list),c=fixed(check(a," ",false),406,25);
-            var view=btn(a,"Где",52,function(){focus=c.node;refresh();});
-            c.onClick=function(){
-                if(!this.node)return;
-                focus=this.node;
-                picks[this.node.token]=this.value?2:0;changed=true;
-                refresh();
-            };
-            rows.push({c:c,v:view});
+    function picker(s,j){
+        var picks=dictCopy(j.marks),initial=dictCopy(j.auto),changed=!!j.edited,img=thumbnail(s);
+        var focus=null,filtered=[],ordered=s.choices.slice(0),i,selectedCount=0,sync=false,painting=false;
+        var view={x:0,y:0,zoom:1},drag=null,under=[],pos=0,hover=null;
+        var sw=1150,sh=780;
+        try{
+            var screens=$.screens,screen=screens[0];
+            for(i=0;i<screens.length;i++)if(screens[i].primary)screen=screens[i];
+            sw=screen.right-screen.left;sh=screen.bottom-screen.top;
+        }catch(_){}
+        var lw=limitTo(Math.round(sw*0.36),370,450),rw=limitTo(sw-lw-108,405,630);
+        var ph=limitTo(sh-290,238,478),width=lw+rw+14;
+        for(i=0;i<ordered.length;i++){
+            if(!ordered[i].desc)describe(ordered[i],s);
+            if(ordered[i].sel)selectedCount++;
         }
-        for(i=0;i<size;i++)oneLine();
-        var nav=row(left);var prev=btn(nav,"‹ Назад",82,function(){page--;render();});
-        var stat=st(nav,"",155);
-        var next=btn(nav,"Далее ›",82,function(){page++;render();});
-        btn(nav,"Все найденные",126,function(){
-            for(var k=0;k<filtered.length;k++) if(!picks[filtered[k].token])picks[filtered[k].token]=2;
+        ordered.sort(function(a,b){
+            var x=a.sel?0:picks[a.token]?1:a.friendly?2:3,y=b.sel?0:picks[b.token]?1:b.friendly?2:3;
+            return x-y || b.b[1]-a.b[1] || a.b[0]-b.b[0] || a.num-b.num;
+        });
+        var u=new Window("dialog","Маска  /  "+j.title);
+        u.orientation="column";u.alignChildren="fill";u.margins=13;u.spacing=9;
+        var main=row(u);main.alignChildren=["left","top"];main.spacing=14;
+        var left=col(main),right=col(main),tools=row(left);st(tools,"Поиск",44);
+        var search=fixed(tools.add("edittext",undefined,""),lw-183,27),only=check(tools,"Отмеченные",false);
+        search.helpTip="Часть текста, имя слоя, цвет или размер";
+        var list=fixed(left.add("listbox",undefined,[],{multiselect:false}),lw,ph);
+        list.minimumSize=[lw,ph];list.maximumSize=[lw,ph];
+        list.helpTip="Один щелчок показывает объект. Двойной щелчок или пробел меняет отметку.";
+        var nav=row(left),toggleButton=btn(nav,"Отметить",106,function(){toggle(focus,false);});
+        var stat=st(nav,"",lw-252);
+        btn(nav,"Все найденные",132,function(){
+            if(!filtered.length)return;
+            for(var k=0;k<filtered.length;k++)mark(filtered[k],true);
             changed=true;render();
         });
-        var preview=fixed(right.add("panel"),292,238);
-        preview.onDraw=function(){try{drawSelection(this,s,picks,focus,img);}catch(_){}};
-        var desc=multi(right,"",292,60);
-        st(right,"Зелёный — выбрано. Розовый — фокус.",292);
+        st(left,"Двойной щелчок или пробел меняет отметку.",lw);
+        var bar=row(right);
+        var minus=btn(bar,"−",34,function(){zoom(1/1.5);});
+        var percent=st(bar,"",51);
+        var plus=btn(bar,"+",34,function(){zoom(1.5);});
+        btn(bar,"Вписать",78,function(){view={x:0,y:0,zoom:1};hover=null;redraw();});
+        var toObject=btn(bar,"К объекту",92,function(){
+            if(focus){centerMask(view,metrics(),focus.b,true);hover=null;redraw();}
+        });
+        var next=btn(bar,"Ещё здесь",81,function(){cycle();});
+        next.helpTip="Показать следующий объект под последним щелчком без изменения маски.";
+        var preview=fixed(right.add("panel"),rw,ph);
+        preview.minimumSize=[rw,ph];preview.maximumSize=[rw,ph];
+        preview.helpTip="Клик меняет выбор. Alt + клик переключает фокус между объектами в одной точке. Для сдвига тяните мышью.";
+        var desc=multi(right,"",rw,47);
+        st(u,"Щелчок на этикетке меняет выбор. Тяните мышью для сдвига. Зелёная рамка показывает выбор, розовая — фокус.",width);
         var actions=row(u);
-        var sel=btn(actions,"Из выделения Illustrator",188,function(){
-            picks={}; for(var k=0;k<ordered.length;k++)if(ordered[k].sel)picks[ordered[k].token]=2;
-            changed=true;focus=null;search.text="";only.value=true;page=0;render();
+        var sel=btn(actions,"Из выделения Illustrator",184,function(){
+            picks={};
+            for(var k=0;k<ordered.length;k++)if(ordered[k].sel)picks[ordered[k].token]=2;
+            changed=true;clearFocus();search.text="";only.value=true;render();
         });
-        var ns=0;for(i=0;i<ordered.length;i++)if(ordered[i].sel)ns++;
-        sel.enabled=!!ns;sel.helpTip="Заменяет галочки текущим выделением на исходной области. Для фото выберите обтравочную группу.";
-        btn(actions,"Автовыбор",114,function(){
-            picks=dictCopy(initial); changed=false;focus=null;only.value=false;search.text="";page=0;render();
+        sel.enabled=!!selectedCount;
+        sel.helpTip="Заменяет галочки выделением на исходной области. Для фото выберите обтравочную группу.";
+        btn(actions,"Автовыбор",107,function(){
+            picks=dictCopy(initial);changed=false;clearFocus();only.value=false;search.text="";render();
         });
-        btn(actions,"Снять все",103,function(){picks={};focus=null;changed=true;only.value=false;render();});
-        st(actions,"Фотографии отмечайте по контуру обтравки.");
-        var foot=row(u),countText=st(foot,"",439);
-        foot.add("button",undefined,"Отмена",{name:"cancel"});
-        var apply=fixed(foot.add("button",undefined,"Применить маску",{name:"ok"}),190,30);
+        btn(actions,"Снять все",98,function(){
+            picks={};changed=true;clearFocus();only.value=false;render();
+        });
+        var countText=st(actions,"",width-693);
+        actions.add("button",undefined,"Отмена",{name:"cancel"}).preferredSize=[87,30];
+        var apply=fixed(actions.add("button",undefined,"Применить маску",{name:"ok"}),175,30);
+        function metrics(){return maskView(s.focus,preview.size.width||rw,preview.size.height||ph,view);}
+        function clearFocus(){focus=null;hover=null;under=[];pos=0;}
+        function mark(n,on){picks[n.token]=on?(j.marks[n.token]||initial[n.token]||2):0;}
+        function label(n){return (picks[n.token]?"●  ":"○  ")+truncateText(n.desc,Math.floor((lw-40)/6.7));}
+        function index(n){
+            for(var k=0;k<filtered.length;k++)if(filtered[k]===n)return k;
+            return -1;
+        }
+        function redraw(){
+            var n=hover||focus;
+            percent.text=Math.round(view.zoom*100)+" %";
+            plus.enabled=view.zoom<16;minus.enabled=view.zoom>1;
+            toObject.enabled=toggleButton.enabled=!!focus;
+            toggleButton.text=focus && picks[focus.token]?"Снять":"Отметить";
+            next.enabled=under.length>1;
+            var extra=under.length>1 && n===focus?"    "+(pos+1)+" / "+under.length:"";
+            desc.text=n?(picks[n.token]?"Выбрано   ·   ":"")+truncateText(n.title,39)+extra+"\n"+
+                n.sz+"   ·   "+truncateText(n.layer,36):
+                (img?"Щёлкните по объекту на этикетке.":"Показаны границы объектов. Выберите рамку.")+
+                "\nЕсли объекты перекрываются, нажмите «Ещё здесь».";
+            if(painting || !u.visible)return;
+            painting=true;
+            try{
+                preview.visible=false;preview.visible=true;
+                try{preview.notify("onDraw");}catch(_){}
+                try{u.update();}catch(_){}
+            }finally{painting=false;}
+        }
         function refresh(){
-            var total=count(picks);countText.text="Отмечено объектов  ·  "+total;
-            apply.enabled=total>0;
-            desc.text=focus ? truncateText(focus.title,34)+"\n"+truncateText(focus.layer,35)+"\n"+focus.sz+"    X "+mm(focus.b[0]-s.focus[0])+"    Y "+mm(s.focus[1]-focus.b[1]) :
-                img?"Показана исходная этикетка.\nНажмите «Где» для проверки объекта.":"Схема габаритов объектов.\nНажмите «Где» для проверки.";
-            try{preview.visible=false;preview.visible=true;preview.notify("onDraw");}catch(_){}
-            try{u.update();}catch(_){}
+            var total=count(picks);countText.text="Выбрано  "+total;apply.enabled=total>0;
+            stat.text="Найдено  "+filtered.length;
+            redraw();
+        }
+        function syncList(){
+            var k=index(focus);
+            sync=true;
+            try{
+                if(k>=0){list.items[k].text=label(focus);list.selection=k;}
+                else list.selection=null;
+            }finally{sync=false;}
+            refresh();
         }
         function render(){
-            filtered=[];
-            var q=clean(search.text).toLowerCase(),k,n,L;
-            for(k=0;k<ordered.length;k++){
-                n=ordered[k];if(only.value && !picks[n.token])continue;
-                if(q && n.search.indexOf(q)<0 && key(n.search).indexOf(key(q))<0)continue;
-                filtered.push(n);
-            }
-            var pages=Math.max(1,Math.ceil(filtered.length/size));page=Math.max(0,Math.min(pages-1,page));
-            for(k=0;k<size;k++){
-                n=filtered[page*size+k];L=rows[k];
-                L.c.node=n; L.c.enabled=L.v.enabled=!!n; L.c.value=n?!!picks[n.token]:false;
-                L.c.text=n?truncateText(n.desc,57):" "; L.c.helpTip=n?n.hint:"";
-            }
-            prev.enabled=page>0;next.enabled=page+1<pages;
-            stat.text=(page+1)+" / "+pages+"     Найдено "+filtered.length; refresh();
+            var query=clean(search.text).toLowerCase(),q=key(query),n;
+            sync=true;
+            try{
+                filtered=[];list.removeAll();
+                for(var k=0;k<ordered.length;k++){
+                    n=ordered[k];if(only.value && !picks[n.token])continue;
+                    if(query && n.search.indexOf(query)<0 && (!q || key(n.search).indexOf(q)<0))continue;
+                    filtered.push(n);list.add("item",label(n));
+                }
+                if(index(focus)<0)clearFocus();
+            }finally{sync=false;}
+            syncList();
         }
-        search.onChanging=only.onClick=function(){page=0;render();};
-        u.onShow=function(){render();};
+        function reveal(){
+            // The preview always represents the entire artwork, independent of list filters.
+            if(index(focus)<0){
+                search.text="";only.value=false;render();
+            }else syncList();
+        }
+        function toggle(n,fromImage){
+            if(!n)return;
+            focus=n;hover=null;changed=true;mark(n,!picks[n.token]);
+            if(only.value && !picks[n.token]){clearFocus();render();}
+            else if(fromImage)reveal();
+            else syncList();
+        }
+        function cycle(){
+            if(!under.length)return;
+            pos=(pos+1)%under.length;focus=under[pos];hover=null;reveal();
+        }
+        function zoom(factor,x,y){
+            var m=metrics();
+            if(typeof x!=="number"||typeof y!=="number"){x=m.W/2;y=m.H/2;}
+            maskZoom(view,m,view.zoom*factor,x,y);hover=null;redraw();
+        }
+        list.onChange=function(){
+            if(sync || !list.selection)return;
+            var n=filtered[list.selection.index];if(!n)return;
+            clearFocus();focus=n;
+            if(view.zoom>1)centerMask(view,metrics(),n.b,false);
+            redraw();
+        };
+        list.onDoubleClick=function(){if(list.selection)toggle(filtered[list.selection.index],false);};
+        list.addEventListener("keydown",function(e){
+            if(e.keyName==="Space" || e.keyName===" "){
+                if(e.preventDefault)e.preventDefault();
+                toggle(focus,false);
+            }
+        });
+        search.onChanging=only.onClick=function(){clearFocus();render();};
+        preview.onDraw=function(){try{drawSelection(this,s,picks,hover||focus,img,metrics());}catch(_){}};
+        preview.addEventListener("mousedown",function(e){
+            if(e.button===2)return;
+            drag={x:e.clientX,y:e.clientY,ox:view.x,oy:view.y,moved:false};
+        });
+        preview.addEventListener("mousemove",function(e){
+            if(painting)return;
+            if(drag){
+                var dx=e.clientX-drag.x,dy=e.clientY-drag.y;
+                if(!drag.moved && dx*dx+dy*dy<16)return;
+                drag.moved=true;hover=null;
+                if(view.zoom>1){
+                    view.x=drag.ox+dx;view.y=drag.oy+dy;metrics();redraw();
+                }
+            }else{
+                var a=maskHits(s,metrics(),e.clientX,e.clientY),n=a.length?a[0]:null;
+                if(hover!==n){hover=n;redraw();}
+            }
+        });
+        preview.addEventListener("mouseup",function(e){
+            var d=drag;drag=null;
+            if(!d || d.moved || Math.abs(d.x-e.clientX)>=4 || Math.abs(d.y-e.clientY)>=4)return;
+            var all=maskHits(s,metrics(),e.clientX,e.clientY);hover=null;
+            if(!all.length){clearFocus();syncList();return;}
+            under=all;pos=0;
+            if(e.altKey){
+                for(var k=0;k<under.length;k++)if(under[k]===focus)pos=k;
+                cycle();
+            }else toggle(under[0],true);
+        });
+        preview.addEventListener("mouseout",function(){
+            if(painting)return;
+            drag=null;
+            if(hover){hover=null;redraw();}
+        });
+        // Some Illustrator builds only expose wheel events to native lists.
+        function wheel(e){
+            var d=e.wheelDelta || -e.deltaY || -e.detail;
+            if(!d)return;
+            if(e.preventDefault)e.preventDefault();
+            zoom(d>0?1.25:0.8,e.clientX,e.clientY);
+        }
+        try{preview.addEventListener("mousewheel",wheel);}catch(_){}
+        try{preview.addEventListener("wheel",wheel);}catch(_){}
+        u.onShow=function(){list.active=true;refresh();};
         render();u.center();
         if(u.show()===1 && count(picks)){j.marks=picks;j.edited=changed;j.on=true;return true;}
         return false;
@@ -1330,7 +1544,7 @@
         s.jobs.sort(jobsort);
     }
     function dialog(s) {
-        var win=new Window("dialog",TITLE+"   /   1.0.4");
+        var win=new Window("dialog",TITLE+"   /   1.1.0");
         win.orientation="column";win.alignChildren="fill";win.margins=15;win.spacing=9;
         var src=row(win),labels=[],i;
         for(i=0;i<doc.artboards.length;i++)labels.push((i+1)+"   "+doc.artboards[i].name);
@@ -1378,7 +1592,7 @@
         photo.onClick=function(){s.onlyImages=this.value;display();};
         var msg=multi(win,"",630,36),foot=row(win);
         var help=btn(foot,"Справка",102,function(){
-            alert("«Этикетка» — исходная монтажная область.\n\nНовые области повторяют размер исходной. Скрипт сохраняет оформление за пределами реза и сам контур. Над этикеткой появится название краски.\n\nДля выборочного покрытия нажмите «Объекты…». Поиск принимает часть текста, цвет, слой или размер. Для фото укажите контур маски. Можно заранее выделить элементы в Illustrator.\n\nВ таблице показано число объектов. Первый экземпляр макета не меняется. Каждый запуск добавляет новый комплект.\n\nШапка остаётся цветной. Проверьте связи, шрифты, выворотки и наложения.",TITLE);
+            alert("«Этикетка» — исходная монтажная область.\n\nНовые области повторяют размер исходной. Скрипт сохраняет оформление за пределами реза и сам контур. Над этикеткой появится название краски.\n\nДля покрытия нажмите «Объекты…». Слева прокручивайте список колесом. Щелчок по строке покажет объект, двойной щелчок или пробел изменит отметку. Справа щёлкните по самой этикетке. Меняйте масштаб кнопками «+» и «−», перетаскивайте мышью. «К объекту» приближает выбранную строку. Alt со щелчком переключает фокус между наложенными объектами. Для фото выберите контур маски.\n\nВ таблице показано число объектов. Первый экземпляр макета не меняется. Каждый запуск добавляет новый комплект.\n\nШапка остаётся цветной. Проверьте связи, шрифты, выворотки и наложения.",TITLE);
         });
         var warn=btn(foot,"Проверка",123,function(){alert(s.warnings.join("\n\n")||"Предупреждений при анализе нет.",TITLE);});
         warn.enabled=s.warnings.length>0;
