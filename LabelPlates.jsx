@@ -1,0 +1,1187 @@
+﻿#target illustrator
+/* Label Plates 1.0 | Разбор этикетки | Adobe Illustrator, ExtendScript ES3
+   Local only. Never saves the document. Source artwork is read, not repainted.
+   The 8244 mask profile records geometry relative to the label cut, in points. */
+(function () {
+    var TITLE = "Разбор этикетки", MARK = "LP1|", MM = 72 / 25.4, GAP = 60,
+        PROCESS = "@CMYK", PAPER = "@paper", TECH = "@tech", BAD = "@check",
+        doc, tempFiles = [], unlocks = [], lastContext = "";
+    function val(obj, prop, fallback) {
+        if(obj===null || typeof obj==="undefined")return fallback;
+        try { var a = obj[prop]; return (a === null || typeof a === "undefined") ? fallback : a; }
+        catch (_) { return fallback; }
+    }
+    function clean(s) { return String(s || "").replace(/[\s\u00a0\u200b]+/g," ").replace(/^ +| +$/g,""); }
+    function truncateText(s,n) { s=clean(s); return s.length > n ? s.substr(0,n-1)+"…" : s; }
+    function key(s) {
+        return clean(s).toLowerCase().replace(/ё/g,"е").replace(/[\s\u00ad_\u2010-\u2015\-.,:®™]/g,"")
+            .replace(/^(pantone|пантон|pms)/,"").replace(/([a-z0-9])с$/,"$1c");
+    }
+    function role(s) {
+        var a=key(s);
+        if (/^(шапка|легенда|header|legend|штамп|таблицасоглас)/.test(a)) return "head";
+        if (/^(размеры|размерэтикетки|размерность|dimensions?|sizes?$)/.test(a)) return "dim";
+        if (/^(лин[иеыя]ярез|линиирез|рез$|высеч|выруб|контуррез|контурвысеч|cut$|cutcontour|dieline|knife)/.test(a)) return "die";
+        if (/^(банка|флакон|бутылка|рендер|продуктиэтикетка|мокап|mockup|bottle|продукт$|визуализация|разборэтикетки)/.test(a)) return "skip";
+        return "";
+    }
+    function isGuide(s) {
+        return role(s)==="die" || /^(чз|границычз|честныйзнак|датирование|регистрация|registration|приводка|размеры|биговка|техконтур|сгиб)$/.test(key(s));
+    }
+    function finish(s) {
+        var a=key(s);
+        if (/софттач|softtouch/.test(a)) return "soft";
+        if (/белила|подложкабел|белаякраска|^white(ink|base|flexo)?$|^opaquewhite$/.test(a)) return "white";
+        if (/тиснен|фольг|серебро|золото|foil|emboss|silver|gold/.test(a)) return "foil";
+        if (/лак$|^лак|varnish|конгрев|лакиров/.test(a)) return "finish";
+        return "";
+    }
+    function rank(j) {
+        return j.kind==="white" ? 20 : j.id===PROCESS ? 30 : j.kind==="soft" ? 40 :
+            j.kind==="foil" ? 50 : j.kind ? 60 : 10;
+    }
+    function jobsort(a,b) { return rank(a)-rank(b) || a.order-b.order || a.index-b.index; }
+    function mm(x) { return String(Math.round(x*10/MM)/10).replace(".",","); }
+    function w(b){return b[2]-b[0];} function h(b){return b[1]-b[3];}
+    function cx(b){return (b[0]+b[2])/2;} function cy(b){return (b[1]+b[3])/2;}
+    function bounds(a) {
+        var b=val(a,"geometricBounds",null) || val(a,"visibleBounds",null);
+        return (b && b.length===4 && isFinite(b[0]+b[1]+b[2]+b[3])) ?
+            [Math.min(b[0],b[2]),Math.max(b[1],b[3]),Math.max(b[0],b[2]),Math.min(b[1],b[3])] : null;
+    }
+    function inside(a,b) { return !!(a&&b&&cx(a)>=b[0]&&cx(a)<=b[2]&&cy(a)<=b[1]&&cy(a)>=b[3]); }
+    function hit(a,b,p) {
+        return a[0]<b[2]+p && b[0]<a[2]+p && a[1]>b[3]-p && b[1]>a[3]-p;
+    }
+    function union(a,b) { return !a ? b : !b ? a : [Math.min(a[0],b[0]),Math.max(a[1],b[1]),Math.max(a[2],b[2]),Math.min(a[3],b[3])]; }
+    function moveRect(b,x,y) { return [b[0]+x,b[1]+y,b[2]+x,b[3]+y]; }
+    function narrow(a,b) { return [Math.max(a[0],b[0]),Math.min(a[1],b[1]),Math.min(a[2],b[2]),Math.max(a[3],b[3])]; }
+    function normBox(b,o) { return [b[0]-o[0],o[1]-b[1],w(b),h(b)]; }
+    function nearBox(a,b,epsilon) {
+        for(var i=0;i<4;i++) if (Math.abs(a[i]-b[i])>epsilon) return false; return true;
+    }
+    function fmt(e) { return (e.message || String(e)) + (e.line ? "  (строка "+e.line+")" : ""); }
+    function fail(msg) { throw new Error(msg); }
+    function note(s,msg) {
+        for(var i=0;i<s.warnings.length;i++) if (s.warnings[i]===msg) return;
+        s.warnings.push(msg);
+    }
+    function dictCopy(o) { var d={}; for (var k in o) if (o.hasOwnProperty(k)) d[k]=o[k]; return d; }
+    function count(o) { var n=0; for(var k in o) if (o.hasOwnProperty(k)&&o[k]) n++; return n; }
+    function cmyk(c,m,y,k) {
+        var v=new CMYKColor(); v.cyan=c; v.magenta=m; v.yellow=y; v.black=k; return v;
+    }
+    function maskColor(kind) {
+        return kind==="white" ? cmyk(60,0,0,0) : kind==="soft" ? cmyk(0,0,100,0) :
+            kind==="foil" ? cmyk(33,25,26,5) : cmyk(0,75,15,0);
+    }
+    function spotId(sp) { return "S:"+sp.name; }
+    function isProcessSpot(sp) { return sp.colorType===ColorModel.PROCESS; }
+    function spotPaint(sp) { var c=new SpotColor(); c.spot=sp; c.tint=100; return c; }
+    function flatKey(c) {
+        var a=[],i;
+        switch(c.typename) {
+        case "CMYKColor": a=[c.cyan,c.magenta,c.yellow,c.black]; break;
+        case "RGBColor": a=[c.red,c.green,c.blue]; break;
+        case "GrayColor": a=[c.gray]; break;
+        case "LabColor": a=[c.l,c.a,c.b]; break;
+        default: return "";
+        }
+        for(i=0;i<a.length;i++) a[i]=Math.round(100*a[i]);
+        return "P:"+c.typename+":"+a.join("/");
+    }
+    function paper(c) {
+        return (c.typename==="CMYKColor" && c.cyan+c.magenta+c.yellow+c.black<0.015) ||
+          (c.typename==="RGBColor" && c.red+c.green+c.blue>=764.99) ||
+          (c.typename==="GrayColor" && c.gray<0.01);
+    }
+    function indexSpots(s) {
+        var spots=doc.spots;
+        for(var i=0;i<spots.length;i++){
+            var sp=spots[i];
+            if (sp.colorType!==ColorModel.SPOT || isGuide(sp.name)) continue;
+            var id=spotId(sp), al="$"+key(sp.name);
+            s.inks[id]={name:sp.name,sp:sp};
+            if(s.alias[al] && s.alias[al]!==id) s.alias[al]="?";
+            else s.alias[al]=id;
+        }
+    }
+    function colorId(c,s,header) {
+        if(!c || c.typename==="NoColor") return "";
+        var id,i,q;
+        if (c.typename==="SpotColor"){
+            var sp=c.spot;
+            if (sp.colorType===ColorModel.REGISTRATION || isGuide(sp.name)) return TECH;
+            if (c.tint<0.005) return PAPER;
+            if (!isProcessSpot(sp)){
+                id=spotId(sp);
+                if(!s.inks[id]) s.inks[id]={name:sp.name,sp:sp};
+                return id;
+            }
+            if(paper(sp.color)) return PAPER;
+            id="G:"+sp.name;
+        } else if (c.typename==="GradientColor"){
+            var st=c.gradient.gradientStops, base="";
+            for(i=0;i<st.length;i++){
+                q=colorId(st[i].color,s,header);
+                if(!q||q===PAPER) continue;
+                if(base && base!==q){ note(s,"Градиент из разных красок пропущен. Проверьте его вручную."); return BAD; }
+                base=q;
+            }
+            return base || PAPER;
+        } else if(c.typename==="PatternColor"){
+            note(s,"Узор оставлен в CMYK целиком. Проверьте его состав."); return PROCESS;
+        } else {
+            if(paper(c)) return PAPER;
+            id=flatKey(c);
+        }
+        if(!id) return PROCESS;
+        if(header) return id;
+        return s.flat[id] || PROCESS;
+    }
+    function idTitle(s,id) {
+        if (s.inks[id]) return s.inks[id].name;
+        return id===PROCESS ? "CMYK" : id===PAPER ? "Бумага" : id===TECH ? "Тех. метка" : "";
+    }
+
+    function pathOf(x) {
+        return x.typename==="CompoundPathItem" ? (x.pathItems.length ? x.pathItems[0] : null) :
+            x.typename==="PathItem" ? x : null;
+    }
+    function clipOf(g) {
+        if(g.typename!=="GroupItem" || !g.clipped) return null;
+        var a=g.pageItems;
+        for(var i=0;i<a.length;i++){var p=pathOf(a[i]); if(p&&p.clipping) return a[i];}
+        return null;
+    }
+    function effective(x) {
+        var c=clipOf(x);
+        if(c) return bounds(c);
+        if(x.typename==="GroupItem" && x.pageItems.length===1 && x.pageItems[0].typename==="GroupItem") return effective(x.pageItems[0]);
+        return bounds(x);
+    }
+    function itemRole(a,base,b,s) {
+        if(base) return base;
+        var r=role(val(a,"name",""));
+        if(r) return r;
+        var p=pathOf(a),paint=p ? (p.stroked?p.strokeColor:p.filled?p.fillColor:null):null;
+        if(paint && paint.typename==="SpotColor" && role(paint.spot.name)==="die") return "die";
+        if(a.typename==="TextFrame" && cy(b)>s.rect[1]-0.29*h(s.rect)){
+            var line=clean(a.contents);
+            if(/^(?:цвета|краски|печать|отделка|pantone|пантон|black\s?\d|cmyk|смук|размер этикетки|софт[\s-]?тач)/i.test(line)||finish(line)) return "head";
+        }
+        return "art";
+    }
+    function rootWalk(s,L,inherited,path,live) {
+        var r=inherited || role(L.name), v=live && L.visible, i,x,b,k,a;
+        var here=path ? path+" / "+L.name : L.name;
+        var sub=L.layers, items=L.pageItems;
+        for(i=0;i<sub.length;i++) rootWalk(s,sub[i],r,here,v);
+        var n=items.length;
+        for(i=0;i<n;i++){
+            x=items[i];
+            if (x.parent.typename!=="Layer" || (x.parent!==L && x.parent.name!==L.name) || val(x,"guides",false)) continue;
+            b=effective(x); if(!b) continue;
+            s.busy.push(b);
+            if(!v || r==="skip" || x.hidden || !inside(b,s.rect)) continue;
+            k=itemRole(x,r,b,s);
+            if(k==="skip") continue;
+            if(w(b)>w(s.rect)*1.3 && !clipOf(x)) {
+                note(s,"Есть объект шире монтажной области. Проверьте группировку и вылеты.");
+            }
+            a={x:x,b:b,layer:here};
+            s[k].push(a); s.box[k]=union(s.box[k],b);
+            if(k==="die" && (!s.cut || w(b)*h(b)>w(s.cut)*h(s.cut))) s.cut=b;
+        }
+    }
+    function labelKey(line) {
+        return clean(line).replace(/^[\u2022\-\d]+[.)]\s*/,"").replace(/^(цвета?|краски?|печать|отделка|слои|технологии)\s*[:=]\s*/i,"");
+    }
+    function headerWalk(s,x) {
+        var i,a=x.typename;
+        if(x.hidden) return;
+        if(a==="GroupItem"){
+            var items=x.pageItems;
+            for(i=0;i<items.length;i++) headerWalk(s,items[i]);
+        } else if(a==="TextFrame"){
+            var b=bounds(x), parts=String(x.contents).split(/[\r\n,;|+]+/);
+            for(i=0;i<parts.length;i++){
+                var t=labelKey(parts[i]);
+                if(t) s.words.push({text:t,b:b,part:i,split:parts.length>1});
+            }
+        } else {
+            var p=pathOf(x),u=bounds(x);
+            if(!p||!u||!p.filled||p.clipping) return;
+            if(w(u)<5 || h(u)<5 || w(u)/h(u)<0.68 || w(u)/h(u)>1.45) return;
+            var col=p.fillColor, id=colorId(col,s,true);
+            if(id && id!==PAPER && id!==TECH && id!==BAD) s.chips.push({b:u,id:id,col:col});
+        }
+    }
+    function headerInfo(s) {
+        var i,j,t,id,k,ch,d,best,word,score;
+        s.words.sort(function(a,b){
+            return (Math.abs(cy(a.b)-cy(b.b))>2?cy(b.b)-cy(a.b):a.b[0]-b.b[0])||a.part-b.part;
+        });
+        for(i=0;i<s.words.length;i++){
+            word=s.words[i]; t=word.text; k=key(t);
+            if(k==="8244") s.sku=true;
+            if(!k || isGuide(t) || role(t) || /^(размер|прозрачн|границы|size|артикул)/.test(k))continue;
+            if(k==="cmyk"||k==="смук"||k==="смик"){s.declared[PROCESS]="CMYK";continue;}
+            if(t.length>68)continue;
+            id=s.inks["S:"+t] ? "S:"+t : s.alias["$"+k];
+            if(id==="?"){note(s,"Несколько похожих красок для «"+t+"». Сверьте имена.");id="";}
+            best=null; score=1e6;
+            if(!word.split) for(j=0;j<s.chips.length;j++){
+                ch=s.chips[j]; var dx=word.b[0]-ch.b[2],dy=Math.abs(cy(word.b)-cy(ch.b));
+                if(dx< -2 || dx>Math.max(28,1.8*w(ch.b)) || dy>h(ch.b)*0.63) continue;
+                d=Math.abs(dx)+2*dy; if(d<score){score=d;best=ch;}
+            }
+            if(id && best && best.id.indexOf("S:")===0 && best.id!==id)
+                note(s,"Рядом с «"+t+"» другой образец. Использовано имя из подписи.");
+            if(!id && best && best.id.indexOf("S:")===0) id=best.id;
+            if(!id && best && /^(P:|G:)/.test(best.id) && (finish(t)||/^(pantone|пантон|pms|black\s*\d)/i.test(t))) {
+                id=best.id; s.flat[id]=id; s.inks[id]={name:t,col:best.col};
+                note(s,"«"+t+"» задан процессным образцом. Цвет сравнивается по значениям.");
+            }
+            if(!id && finish(t)) id="M:"+k;
+            if(!id && /^(pantone|пантон|pms|black\s*\d)/i.test(t)) id="M:"+k;
+            if(!id)continue;
+            s.declared[id]=t; s.order[id]=i;
+        }
+        for(i=0;i<s.chips.length;i++){
+            id=s.chips[i].id;
+            if(id.indexOf("S:")===0 && !s.declared[id]) s.declared[id]=s.inks[id].name;
+        }
+    }
+    function addPaint(n,s,id) {
+        if(!id||id===TECH||id===BAD||id===PAPER) return;
+        n.ids[id]=true;
+    }
+    function readText(n,s) {
+        var a=n.x,chars=a.characters,N=chars.length,i,r=null;
+        if(val(a,"nextFrame",null)||val(a,"previousFrame",null)) s.linked=true;
+        n.text=String(a.contents); n.len=N; n.runs=[];
+        for(i=0;i<N;i++){
+            var c=chars[i], attr=c.characterAttributes, f=colorId(val(attr,"fillColor",null),s,false), z=colorId(val(attr,"strokeColor",null),s,false);
+            var blank=/^[\s\u00ad\u200b\uFEFF]+$/.test(c.contents);
+            if(!r || r.f!==f || r.z!==z) {
+                r={a:i,e:i+1,f:f,z:z}; n.runs.push(r);
+            } else r.e=i+1;
+            if(!blank){addPaint(n,s,f); addPaint(n,s,z);}
+            if(f || z) n.inked=true;
+        }
+    }
+    function selected(x,s) {
+        var u=val(x,"uuid","");
+        if(u && s.sel["$"+u]) return true;
+        for(var i=0;i<s.selected.length;i++) if(s.selected[i]===x) return true;
+        return false;
+    }
+    function tree(s,x,layer,chosen,clip,hidden) {
+        var t=x.typename, b=effective(x), name=clean(val(x,"name","")),p,i,g,k,child;
+        var n={x:x,type:t,b:b,layer:layer,name:name,ids:{},children:[],uid:val(x,"uuid",""),sel:chosen||selected(x,s)};
+        if(hidden||x.hidden||!b||val(x,"guides",false)){n.skip=true;return n;}
+        if(t==="GroupItem"){
+            g=clipOf(x);
+            n.clip=!!g;
+            var clipLeaf=null,chosenPhoto=false;
+            if(x.clipped && !g) note(s,"Проверьте группу с нестандартной обтравочной маской.");
+            var list=x.pageItems, next=layer+(name ? " / "+name : "");
+            for(i=0;i<list.length;i++){
+                var ch=list[i], isClip=!!(g && (ch===g || val(pathOf(ch),"clipping",false)));
+                child=tree(s,ch,next,n.sel,isClip,false);
+                if (isClip)clipLeaf=child;
+                if (child.image && child.sel)chosenPhoto=true;
+                n.children.push(child);
+            }
+            if(clipLeaf && chosenPhoto)clipLeaf.sel=true;
+            return n;
+        }
+        n.clipPath=!!clip;
+        p=pathOf(x);
+        if(p){
+            n.f=p.filled?colorId(p.fillColor,s,false):"";
+            n.z=p.stroked?colorId(p.strokeColor,s,false):"";
+            n.inked=!!(n.f||n.z);
+            addPaint(n,s,n.f);addPaint(n,s,n.z);
+            n.canMask=n.inked||n.clipPath;
+        } else if(t==="TextFrame"){
+            readText(n,s); n.canMask=!!n.inked;
+        } else if(t==="RasterItem"||t==="PlacedItem"||t==="MeshItem"){
+            n.image=true; n.raster=t!=="MeshItem"; n.ids[PROCESS]=true;
+            if(t==="PlacedItem"){
+                var file=val(x,"file",null);
+                if(file && !name) n.name=File.decode(file.name);
+                if(!file || !val(file,"exists",false)) note(s,"Не найдена внешняя связь. Проверьте панель «Связи» перед выпуском.");
+            }
+            if(t==="MeshItem") note(s,"Сетчатый градиент перенесён в CMYK целиком.");
+        } else {
+            note(s,"Не разобран объект "+t+". Проверьте эффекты и символы."); n.skip=true; return n;
+        }
+        n.num=s.leaves.length; n.token="n"+n.num;
+        s.leaves.push(n);
+        if(n.canMask) s.choices.push(n);
+        for(k in n.ids) if(n.ids.hasOwnProperty(k)) {
+            s.used[k]=(s.used[k]||0)+1;
+            if(n.f===k||n.image) {
+                if(!s.backgrounds[k])s.backgrounds[k]=[];
+                s.backgrounds[k].push(n);
+            }
+        }
+        if(n.raster) s.images++;
+        return n;
+    }
+    function inferHeader(s) {
+        if(!s.cut || s.head.length || !s.art.length) return;
+        function aboveLabel(x) {
+            if(x.typename==="TextFrame")return /^(цвета|краски|печать|отделка|pantone|пантон|pms |black\s*\d|cmyk|смик|размер этикетки|софт[\s-]?тач)/i.test(clean(x.contents));
+            if(x.typename==="GroupItem")for(var k=0;k<x.pageItems.length;k++) if(aboveLabel(x.pageItems[k]))return true;
+            return false;
+        }
+        var rest=[],i,a;s.box.art=null;
+        for(i=0;i<s.art.length;i++){
+            a=s.art[i];
+            if(a.b[3]>s.cut[1]+15 && aboveLabel(a.x)){
+                s.head.push(a);s.box.head=union(s.box.head,a.b);
+            } else {rest.push(a);s.box.art=union(s.box.art,a.b);}
+        }
+        s.art=rest;
+    }
+    function scan(idx) {
+        var board=doc.artboards[idx],a=board.artboardRect;
+        var s={idx:idx,name:board.name,rect:[a[0],a[1],a[2],a[3]],head:[],dim:[],die:[],art:[],box:{},busy:[],
+            selected:[],sel:{},words:[],chips:[],declared:{},order:{},inks:{},flat:{},alias:{},warnings:[],
+            leaves:[],choices:[],roots:[],images:0,used:{},backgrounds:{},jobs:[],onlyImages:false,knockout:true};
+        var i,q=doc.selection;
+        if(q && !q.typename)for(i=0;i<q.length;i++){s.selected.push(q[i]);s.sel["$"+val(q[i],"uuid","")]=true;}
+        indexSpots(s);
+        for(i=0;i<doc.layers.length;i++)rootWalk(s,doc.layers[i],"","",true);
+        inferHeader(s);
+        s.focus=s.cut||s.box.art||s.rect;
+        for(i=0;i<s.head.length;i++) headerWalk(s,s.head[i].x);
+        headerInfo(s);
+        for(i=0;i<s.art.length;i++){
+            lastContext="Объект слоя «"+s.art[i].layer+"»";
+            s.roots.push(tree(s,s.art[i].x,s.art[i].layer,false,false,false));
+        }
+        lastContext="";
+        s.preset=profile8244(s);
+        buildJobs(s);
+        s.useHead=!!s.head.length;
+        s.useDim=!!s.dim.length; s.useDie=!!s.die.length;
+        return s;
+    }
+
+    function profile8244(s) {
+        if(!s.cut || !(s.sku || /(^|\D)8244(\D|$)/.test(doc.name))) return null;
+        if(Math.abs(w(s.cut)-136*MM)>3.2 || Math.abs(h(s.cut)-107*MM)>3.2) return null;
+        if(!s.used[s.alias["$black7c"]] || !s.used[s.alias["$3252c"]]) return null;
+        var o=[cx(s.cut)-68*MM,cy(s.cut)+53.5*MM];
+        var target=[
+            [0,215.28,201.09,88.03],[44.69,60.12,68.37,12],[260.64,260.59,23.46,11.29],
+            [222.8,232.69,32.17,57.21],[296.42,233.2,68.03,56.69],
+            [222.9,42.72,101.05,9.5],[222.9,71.13,101.05,9.5],[222.9,95.24,101.05,9.5],
+            [336.57,43.35,27.77,3.63],[336.57,53.73,27.77,3.63],[336.57,63.33,27.77,5.19],
+            [336.57,73.71,27.77,5.19],[336.57,84.87,27.77,3.63],[336.57,95.26,27.77,3.63],
+            [336.57,105.64,27.77,3.63],[336.57,116.02,27.77,3.63]];
+        var white={},soft={},found={},i,j,n,t,b;
+        for(i=0;i<s.choices.length;i++){
+            n=s.choices[i]; b=normBox(n.b,o);
+            if(n.type==="TextFrame"){
+                t=clean(n.text).toUpperCase().replace(/\s/g,"");
+                if(/^(TEENCARE|TEEN|CARE)$/.test(t) && b[0]<130 && b[1]>60 && b[1]<145){
+                    white[n.token]=2; n.friendly="TEEN CARE";
+                }
+                continue;
+            }
+            for(j=0;j<target.length;j++){
+                if(found["p"+j]|| !nearBox(b,target[j],0.9)) continue;
+                if((j===3||j===4)&&n.f!==PAPER)continue;
+                found["p"+j]=true; white[n.token]=2;
+                if(j===0)soft[n.token]=2;
+                n.friendly=["Нижняя бирюзовая плашка","Плашка PRO INTIMO","Плашка артикула","Фон штрихкода","Поле ЧЗ",
+                    "Фото • сакура","Фото • малина","Фото • алоэ"][j] || ("Шкала pH • "+(15-j));
+                break;
+            }
+            if(nearBox(b,[124.36,24.39,31.87,31.87],1))n.friendly="Серебряный крест";
+            if(nearBox(b,[0,192.65,201.09,22.64],1))n.friendly="Серебряная полоса";
+        }
+        if(!count(soft) || count(found)<8) {
+            note(s,"Обнаружен другой вариант 8244. Выберите объекты для масок вручную.");return null;
+        }
+        if(count(found)!==16 || count(white)<17)
+            note(s,"Часть макета 8244 изменилась. Сверьте галочки для белил.");
+        return {white:white,soft:soft};
+    }
+    function makeJob(s,id,title,kind) {
+        var ink=s.inks[id]||{}, ix=s.jobs.length, n,i;
+        var job={id:id,title:title,kind:kind||"",index:ix,order:typeof s.order[id]==="number"?s.order[id]:5000+ix,
+                 ink:ink,auto:{},marks:{},used:s.used[id]||0,declared:!!s.declared[id]};
+        if(job.kind){
+            for(i=0;i<s.choices.length;i++){
+                n=s.choices[i];
+                if(n.ids[id]) job.auto[n.token]=1;
+                else if(key(n.name)===key(title) || key(n.layer.split(" / ").pop())===key(title)) job.auto[n.token]=2;
+            }
+            if(!count(job.auto) && s.preset && s.preset[kind]) job.auto=dictCopy(s.preset[kind]);
+            job.marks=dictCopy(job.auto);
+        }
+        job.on=job.kind?!!count(job.marks):!!job.used;
+        s.jobs.push(job);
+        return job;
+    }
+    function buildJobs(s) {
+        var all={},id,i,j,kind,t,seen={},a=s.jobs,def;
+        for(id in s.declared) if(s.declared.hasOwnProperty(id)) all[id]=true;
+        for(id in s.used) if(s.used.hasOwnProperty(id)) all[id]=true;
+        for(id in all) if(all.hasOwnProperty(id)){
+            t=s.declared[id]||idTitle(s,id); kind=finish(t)||finish(idTitle(s,id));
+            if(!kind && id.indexOf("M:")===0) {
+                kind="assign";
+                note(s,"Для «"+t+"» не найден образец. Назначьте объекты или проверьте имя краски.");
+            }
+            if(!kind && !s.used[id] && id!==PROCESS) kind="assign";
+            j=makeJob(s,id,t,kind);
+            if(kind) seen[kind]=true;
+        }
+        def=[["white","Белила флекса"],["soft","Матовый софт-тач лак"],["foil","Тиснение серебро"]];
+        for(i=0;i<def.length;i++){
+            kind=def[i][0];t=def[i][1];
+            if(seen[kind])continue;
+            id=s.alias["$"+key(t)];
+            if(!id||id==="?") id="M:"+key(t);
+            makeJob(s,id,t,kind);
+        }
+        a.sort(jobsort);
+    }
+    function jobCount(s,j) {
+        return j.kind ? count(j.marks) : j.id===PROCESS&&s.onlyImages ? s.images : j.used;
+    }
+    function picked(s) {
+        var a=[];
+        for(var i=0;i<s.jobs.length;i++) if(s.jobs[i].on) a.push(s.jobs[i]);
+        return a;
+    }
+    function paperOn(s,n,j) {
+        if(!s.knockout || j.kind) return false;
+        var a=s.backgrounds[j.id]||[],b=n.b;
+        for(var i=0;i<a.length;i++){
+            var under=a[i];
+            if(under.num<=n.num || under===n || w(under.b)<1 || h(under.b)<1)continue;
+            var z=narrow(under.b,b);
+            if(w(z)>0&&h(z)>0&&w(z)*h(z)>0.34*Math.max(0.01,w(b)*h(b)))return true;
+        }
+        return false;
+    }
+    function plan(n,s,j) {
+        var m={n:n,take:false},i,c;
+        if(n.skip) return m;
+        if(n.type==="GroupItem"){
+            m.kids=[];
+            for(i=0;i<n.children.length;i++){
+                c=plan(n.children[i],s,j); m.kids.push(c);
+                if(c.take)m.take=true;
+                if(c.take&&c.n.clipPath&&c.paint) m.flatClip=true;
+                if(c.take&&!c.n.clipPath) m.content=true;
+            }
+        } else if(j.kind && j.marks[n.token]){
+            m.take=true; m.paint=j.marks[n.token]===2;
+        } else if(!j.kind){
+            if(j.id===PROCESS && s.onlyImages) m.take=!!n.raster;
+            else{
+                m.white=!!(n.f===PAPER||n.z===PAPER||n.runs) && paperOn(s,n,j);
+                m.take=!!n.ids[j.id] || (m.white && (n.f===PAPER||n.z===PAPER||hasWhite(n)));
+            }
+        }
+        return m;
+    }
+    function hasWhite(n) {
+        if(n.runs) for(var i=0;i<n.runs.length;i++) if(n.runs[i].f===PAPER||n.runs[i].z===PAPER) return true;
+        return false;
+    }
+    function keepColor(id,m,j) { return id===j.id || (m.white && id===PAPER); }
+    function describe(n,s) {
+        var names=[],k;
+        for(k in n.ids) if(n.ids.hasOwnProperty(k)) names.push(idTitle(s,k));
+        var title=n.friendly || (n.text?truncateText(n.text,45):n.name) || (n.clipPath?"Контур фотографии":
+            n.type==="CompoundPathItem"?"Составной контур":n.f===PAPER?"Белый фон":n.f?"Фигура":"Линия");
+        var col=names.length?names.join(" + "):idTitle(s,n.f||n.z);
+        n.title=title; n.sz=mm(w(n.b))+" × "+mm(h(n.b))+" мм";
+        n.desc=truncateText(title,30)+"   ·   "+n.sz+(col?"   ·   "+truncateText(col,20):"");
+        n.search=clean(title+" "+n.layer+" "+col+" "+n.sz+" "+n.name+" "+(n.text||"")+" "+(n.clipPath?" фото маска обтравка":"")).toLowerCase();
+        n.hint=title+"\n"+n.layer+"\n"+n.sz+"    X "+mm(n.b[0]-s.focus[0])+"    Y "+mm(s.focus[1]-n.b[1])+" мм";
+    }
+
+    // Only temporarily release locks on ancestors that must be duplicated.
+    function release(x) {
+        var a=x,parents=[],i;
+        while(a && a.typename!=="Document" && a.typename!=="Application"){
+            parents.push(a); a=a.parent;
+        }
+        for(i=parents.length-1;i>=0;i--) if(val(parents[i],"locked",false)){
+            parents[i].locked=false; unlocks.push(parents[i]);
+        }
+    }
+    function restoreLocks() {
+        var ok=true;
+        while(unlocks.length){
+            var x=unlocks.pop();
+            try{x.locked=true;}catch(_){ok=false;}
+        }
+        return ok;
+    }
+    function duplicateAt(x,dest,dx,dy) {
+        release(x);
+        var r=x.duplicate(dest,ElementPlacement.PLACEATEND);
+        if(!r || r.typename!==x.typename) r=dest.pageItems[dest.pageItems.length-1];
+        if(!r || r===x || r.typename!==x.typename || (r.parent!==dest && (r.parent.typename!==dest.typename || r.parent.name!==dest.name))) fail("Не удалось проверить копию "+x.typename+".");
+        if(r.locked) r.locked=false;
+        r.translate(dx,dy,true,true,true,true);
+        return r;
+    }
+    function changeAttrs(attr,fill,stroke) {
+        if(fill) attr.fillColor=fill;
+        if(stroke) attr.strokeColor=stroke;
+    }
+    function span(tf,start,stop,fill,stroke) {
+        if(stop<=start || (!fill&&!stroke))return;
+        if(stop-start>1) {
+            var tr=tf.textRange, offset=val(tr,"start",null), valid=false;
+            if(typeof offset==="number") try{
+                tr.end=offset+stop; tr.start=offset+start;
+                valid=tr.start===offset+start && tr.end===offset+stop && tr.length===stop-start;
+            }catch(_){}
+            if(valid){changeAttrs(tr.characterAttributes,fill,stroke);return;}
+        }
+        var a=tf.characters;
+        for(var i=start;i<stop;i++)changeAttrs(a[i].characterAttributes,fill,stroke);
+    }
+    function separateText(copy,m,j) {
+        var n=m.n;
+        if(copy.characters.length!==n.len||copy.contents!==n.text)
+            fail("После копирования изменилась длина текста «"+truncateText(n.text,26)+"». Проверьте связанные рамки.");
+        var no=new NoColor(),i,r,fill,stroke;
+        var lineCount=copy.lines.length;
+        for(i=n.runs.length-1;i>=0;i--){
+            r=n.runs[i]; fill=null; stroke=null;
+            if(r.f) fill=m.paint ? j.paint : keepColor(r.f,m,j)?null:no;
+            if(r.z) stroke=m.paint ? j.paint : keepColor(r.z,m,j)?null:no;
+            span(copy,r.a,r.e,fill,stroke);
+        }
+        if(copy.contents!==n.text || copy.characters.length!==n.len || copy.lines.length!==lineCount)
+            fail("Изменился перенос в тексте «"+truncateText(n.text,28)+"». Проверьте наличие шрифта.");
+    }
+    function uninkClip(item) {
+        var p=pathOf(item);
+        if(!p) return;
+        if(p.filled)p.filled=false;
+        if(p.stroked)p.stroked=false;
+    }
+    function separateItem(copy,m,j) {
+        var n=m.n,i,c,p,x,items;
+        if(copy.typename!==n.type) fail("Не совпала структура группы. Сборка остановлена.");
+        if(copy.locked)copy.locked=false;
+        if(!m.take){
+            if(n.clipPath) uninkClip(copy);
+            else if(!copy.hidden) copy.hidden=true;
+            return;
+        }
+        if(n.type==="GroupItem"){
+            items=copy.pageItems;
+            if(items.length!==m.kids.length) fail("Изменилось число элементов в копии группы.");
+            var refs=[];
+            for(i=0;i<items.length;i++)refs.push(items[i]);
+            if(m.flatClip && !m.content && copy.clipped) copy.clipped=false;
+            for(i=0;i<m.kids.length;i++){
+                c=m.kids[i]; x=refs[i];
+                separateItem(x,c,j);
+            }
+        } else if(n.type==="TextFrame") {
+            separateText(copy,m,j);
+        } else if(!n.image) {
+            p=pathOf(copy);
+            if(!p) fail("Не удалось получить контур.");
+            if(m.paint){
+                if(n.clipPath && val(p,"clipping",false) && !val(copy.parent,"clipped",false))p.clipping=false;
+                if(n.f || n.clipPath){
+                    p.filled=true; p.fillColor=j.paint;
+                    try{p.fillOverprint=false;}catch(_){}
+                }
+                if(n.z && !n.clipPath){p.stroked=true; p.strokeColor=j.paint;}
+                else if(p.stroked)p.stroked=false;
+                copy.opacity=100;
+                try{copy.blendingMode=BlendModes.NORMAL;}catch(_){}
+            }else{
+                if(p.filled && !keepColor(n.f,m,j))p.filled=false;
+                if(p.stroked && !keepColor(n.z,m,j))p.stroked=false;
+            }
+        }
+    }
+    function soloClip(m) {
+        if(m.n.clipPath && m.paint)return m;
+        if(!m.kids) return null;
+        var unique=null;
+        for(var i=0;i<m.kids.length;i++)if(m.kids[i].take){
+            if(unique) return null;
+            unique=m.kids[i];
+        }
+        return unique && (!m.n.clip || unique.n.clipPath) ? soloClip(unique) : null;
+    }
+    function doArt(s,j,layer,dx,dy) {
+        var i,m,copy,total=0;
+        for(i=0;i<s.roots.length;i++){
+            m=plan(s.roots[i],s,j);
+            if(!m.take) continue;
+            m=soloClip(m)||m;
+            copy=duplicateAt(m.n.x,layer,dx,dy);
+            separateItem(copy,m,j);total++;
+        }
+        if(!total)fail("Для «"+j.title+"» не найдено видимых объектов.");
+    }
+    function copyService(arr,layer,dx,dy) {
+        for(var i=0;i<arr.length;i++)duplicateAt(arr[i].x,layer,dx,dy);
+    }
+    function inkFor(j,tx) {
+        var ink=j.ink;
+        if(ink.sp) return spotPaint(ink.sp);
+        if(ink.col) return ink.col;
+        if(j.id===PROCESS) return null;
+        var old;
+        try{old=doc.swatches.getByName(j.title);}catch(_){}
+        if(old && old.color.typename==="SpotColor" && old.color.spot.colorType===ColorModel.SPOT) return old.color;
+        if(old)fail("У образца «"+j.title+"» уже есть процессный цвет. Дайте маске другое имя.");
+        var sp=doc.spots.add(); tx.spots.push(sp);
+        sp.name=j.title; sp.colorType=ColorModel.SPOT; sp.color=maskColor(j.kind);
+        return spotPaint(sp);
+    }
+    function newLayer(parent,name) {var l=parent.layers.add(); l.name=name; return l;}
+    function labelText(layer,str,x,y,sz,width,centered,color) {
+        var t=layer.textFrames.add();
+        t.contents=str;
+        var a=t.textRange.characterAttributes;
+        try {a.textFont=app.textFonts.getByName("MyriadPro-Regular");}
+        catch(_){try{a.textFont=app.textFonts.getByName("ArialMT");}catch(__){}}
+        a.size=sz; a.fillColor=color||cmyk(0,0,0,100); a.strokeColor=new NoColor();
+        if(t.width>width) a.size=sz*width/t.width*0.98;
+        t.left=x-(centered?t.width/2:0); t.top=y+t.height/2;
+        return t;
+    }
+    function square(layer,x,y,z,paint) {
+        var f=layer.pathItems.rectangle(y,x,z,z); f.stroked=false; f.filled=true; f.fillColor=paint;
+    }
+    function layout(s,jobs) {
+        var head=s.useHead?s.box.head:null,b=s.rect,top=s.focus[1];
+        if(s.box.art)top=Math.max(top,s.box.art[1]);
+        var end=head?head[3]:b[1], start=s.useDim?Math.max(s.box.dim[1],top):top;
+        var space=end-start, cols=Math.min(3,Math.max(1,Math.floor((w(b)-16)/124)));
+        var rows=Math.ceil(jobs.length/cols);
+        var extra=0,y=start+Math.min(15.5,space*0.48);
+        if(!head){ extra=38+rows*16; y=b[1]+extra-14; }
+        else if(space<24){extra=30;y=b[1]+15;}
+        return {width:w(b),height:h(b)+extra,extra:extra,cols:cols,rows:rows,ty:y,head:!!head};
+    }
+    function legend(s,jobs,j,layer,rc,dx,dy,info) {
+        var y=info.ty+dy, width=w(rc),center=cx(s.focus)+dx;
+        var maxWidth=Math.min(width-12,2*(center-rc[0])-8,2*(rc[2]-center)-8);
+        if(!info.head || maxWidth<88){center=cx(rc);maxWidth=width-12;}
+        var title=labelText(layer,j.title,center,y,12,maxWidth,true);
+        title.name="Название • "+j.title;
+        if(info.head)return title;
+        var colw=(width-12)/info.cols;
+        for(var i=0;i<jobs.length;i++){
+            var x=rc[0]+7+(i%info.cols)*colw, yt=y-15-Math.floor(i/info.cols)*16, a=jobs[i], p=a.paint;
+            if(a.id===PROCESS){
+                square(layer,x,yt,4,cmyk(100,0,0,0)); square(layer,x+4,yt,4,cmyk(0,100,0,0));
+                square(layer,x,yt-4,4,cmyk(0,0,100,0)); square(layer,x+4,yt-4,4,cmyk(0,0,0,100));
+            } else square(layer,x,yt,8,p);
+            labelText(layer,a.title,x+12,yt-4,8.5,colw-18,false);
+            if(a===j) square(layer,x-3,yt,1.8,cmyk(0,0,0,100));
+        }
+        return title;
+    }
+
+    function recordKey(s) {return MARK+s.idx+"|"+encodeURIComponent(s.name)+"|";}
+    function pack(s) {
+        var str=recordKey(s)+[s.onlyImages?1:0,s.knockout?1:0,s.useHead?1:0,s.useDim?1:0,s.useDie?1:0].join(""),i,j,k,n,m;
+        for(i=0;i<s.jobs.length;i++){
+            j=s.jobs[i]; m=[];
+            if(j.kind && j.edited){
+                for(k=0;k<s.choices.length;k++){
+                    n=s.choices[k];
+                    if(j.marks[n.token]){
+                        if(!n.uid)return "";
+                        m.push(j.marks[n.token]+":"+n.uid);
+                    }
+                }
+            }
+            str+="|"+[encodeURIComponent(j.id),j.on?1:0,j.edited?1:0,encodeURIComponent(j.title),j.custom?1:0,m.join(",")].join("~");
+        }
+        return str;
+    }
+    function retrieve(s) {
+        var i,L,G,j,v;
+        for(i=0;i<doc.layers.length;i++){
+            L=doc.layers[i];
+            if(L.name.indexOf(TITLE+" • ")!==0)continue;
+            for(var k=0;k<L.layers.length;k++){
+                if(!/^(Шапка макета|Легенда)$/.test(L.layers[k].name))continue;
+                G=L.layers[k].textFrames;
+                for(j=0;j<G.length;j++){
+                    if(val(G[j],"name","").indexOf("Название • ")!==0)continue;
+                    v=val(G[j],"note","");
+                    if(v.indexOf(recordKey(s))===0)return v;
+                }
+            }
+        }
+        return "";
+    }
+    function recall(s,str) {
+        if(!str || str.indexOf(recordKey(s))!==0)return false;
+        var a=str.substr(recordKey(s).length).split("|"),k=a[0],i,b,m,j,q,id,t,d={},map={};
+        if(!/^[01]{5}$/.test(k))return false;
+        for(i=0;i<s.choices.length;i++)d["$"+s.choices[i].uid]=s.choices[i];
+        for(i=0;i<s.jobs.length;i++)map[s.jobs[i].id]=s.jobs[i];
+        s.onlyImages=k.charAt(0)==="1"; s.knockout=k.charAt(1)==="1";
+        s.useHead=!!s.head.length && k.charAt(2)==="1";
+        s.useDim=!!s.dim.length && k.charAt(3)==="1"; s.useDie=!!s.die.length && k.charAt(4)==="1";
+        for(i=1;i<a.length;i++){
+            b=a[i].split("~"); if(b.length!==6)continue;
+            id=decodeURIComponent(b[0]);j=map[id];t=decodeURIComponent(b[3]);
+            if(!j && id.indexOf("M:")===0) {
+                for(var ix=0;ix<s.jobs.length;ix++) if(key(t)===key(s.jobs[ix].title)&&s.jobs[ix].kind)j=s.jobs[ix];
+            }
+            if(!j && b[4]==="1" && t.length>0 && t.length<=70) {
+                var known=s.alias["$"+key(t)];
+                if(known&&known!=="?" && map[known])j=map[known];
+                else {j=makeJob(s,known&&known!=="?"?known:id,t,"custom");j.custom=true;}
+            }
+            if(!j)continue;
+            j.on=b[1]==="1";
+            if(b[2]!=="1" || !j.kind)continue;
+            m=b[5]?b[5].split(","):[]; var marks={},ok=true;
+            for(var p=0;p<m.length;p++){
+                q=m[p].split(":");
+                if(!d["$"+q[1]]){ok=false;break;}
+                marks[d["$"+q[1]].token]=Number(q[0])===1?1:2;
+            }
+            if(ok){j.marks=marks;j.edited=true;}
+            else {j.on=false;note(s,"«"+j.title+"» выключено. Часть отмеченных объектов заменена.");}
+        }
+        s.jobs.sort(jobsort);
+        return true;
+    }
+    function busy(s,rc) {
+        var i;
+        for(i=0;i<doc.artboards.length;i++)if(hit(doc.artboards[i].artboardRect,rc,0.5))return true;
+        for(i=0;i<s.busy.length;i++)if(hit(s.busy[i],rc,0.25))return true;
+        return false;
+    }
+    function safeNames() {
+        var a={},i;
+        for(i=0;i<doc.artboards.length;i++)a["$"+doc.artboards[i].name]=1;
+        return a;
+    }
+    function unique(n,lookup) {
+        var test=n,i=1;
+        while(lookup["$"+test])test=n+" • "+(++i);
+        lookup["$"+test]=1;return test;
+    }
+    function removeBoards(start) {
+        var a=doc.artboards;
+        while(a.length>start)a[a.length-1].remove();
+    }
+    function place(s,jobs,info,tx) {
+        var W=info.width,H=info.height,wstep=W+GAP,hstep=H+GAP,src=s.rect, names=safeNames();
+        var cropAbove=info.extra, candidates=[],i,a,j,r,c,b,ok,x,y,rects,ab,last="";
+        var n=jobs.length,cols=Math.min(n,8),lower=src[3],top=src[1],left=src[0];
+        for(i=0;i<tx.start;i++) {
+            a=doc.artboards[i].artboardRect; lower=Math.min(lower,a[3]); top=Math.max(top,a[1]); left=Math.min(left,a[0]);
+        }
+        candidates.push([src[2]+GAP,src[1]+cropAbove,cols]);
+        for(i=0;i<4;i++){
+            var col=i===0?cols:Math.max(1,Math.floor(cols/(i+1)));
+            if(i>0&&col===cols)continue;
+            for(j=0;j<4;j++)candidates.push([src[0],src[3]-GAP-j*hstep,col]);
+            candidates.push([src[0],lower-GAP,col],[left,lower-GAP,col],[src[0],top+Math.ceil(n/col)*hstep,col],
+                [src[0]-col*wstep,src[1]+cropAbove,col]);
+            if(col===1)break;
+        }
+        for(i=0;i<candidates.length;i++){
+            c=candidates[i];ok=true;rects=[];
+            for(j=0;j<n;j++){
+                x=c[0]+(j%c[2])*wstep;y=c[1]-Math.floor(j/c[2])*hstep;
+                r=[x,y,x+W,y-H];
+                if(busy(s,r)){ok=false;break;}
+                rects.push(r);
+            }
+            if(!ok) continue;
+            try{
+                for(j=0;j<n;j++){
+                    ab=doc.artboards.add(rects[j]); b=ab.artboardRect;
+                    if(!nearBox(b,rects[j],0.1))fail("Illustrator переместил область за границы холста.");
+                    rects[j]=[b[0],b[1],b[2],b[3]];
+                }
+            }catch(e){last=fmt(e);removeBoards(tx.start);continue;}
+            for(j=0;j<n;j++)doc.artboards[tx.start+j].name=unique(jobs[j].title,names);
+            return rects;
+        }
+        fail("Не нашлось места для комплекта. Освободите место справа или снизу от этикетки."+ (last?"\n"+last:""));
+    }
+    function makeProgress(title,amount) {
+        var p={}; try{
+            p.win=new Window("palette",title); p.win.alignChildren="fill";
+            p.text=p.win.add("statictext",undefined,"Подготовка…"); p.text.preferredSize.width=385;
+            p.bar=p.win.add("progressbar",undefined,0,amount);p.win.center();p.win.show();
+        }catch(_) {}
+        return p;
+    }
+    function tick(p,index,msg) { try{p.text.text=msg;p.bar.value=index;p.win.update();}catch(_){} }
+    function stopProgress(p) {try{p.win.close();}catch(_){}}
+    function assemble(s,jobs) {
+        var start=doc.artboards.length,tx={start:start,spots:[],layer:null}, i,j,info=layout(s,jobs),ol=doc.activeLayer;
+        var view=doc.artboards.getActiveArtboardIndex(),progress=makeProgress(TITLE,jobs.length+1),done=false;
+        try{
+            lastContext="Размещение монтажных областей";
+            var dest=place(s,jobs,info,tx);
+            var parent=tx.layer=newLayer(doc,TITLE+" • "+s.name+" • "+(start+1)+"–"+(start+jobs.length));
+            var die=s.useDie?newLayer(parent,"Линия реза"):null, layers=[];
+            for(i=jobs.length-1;i>=0;i--){
+                j=jobs[i];lastContext="Краска «"+j.title+"»";j.paint=inkFor(j,tx);
+                layers[i]=newLayer(parent,("0"+(i+1)).slice(-2)+"  "+j.title);
+            }
+            var dim=s.useDim?newLayer(parent,"Размеры этикетки"):null;
+            var stamp=null,head=newLayer(parent,s.useHead?"Шапка макета":"Легенда");
+            for(i=0;i<jobs.length;i++){
+                j=jobs[i];var r=dest[i],dx=r[0]-s.rect[0],dy=r[3]-s.rect[3];
+                tick(progress,i+1,(i+1)+" / "+jobs.length+"      "+j.title);
+                lastContext="Разбор «"+j.title+"»";
+                doArt(s,j,layers[i],dx,dy);
+                lastContext="Копирование шапки и размеров для «"+j.title+"»";
+                if(die)copyService(s.die,die,dx,dy);
+                if(dim)copyService(s.dim,dim,dx,dy);
+                if(s.useHead)copyService(s.head,head,dx,dy);
+                var caption=legend(s,jobs,j,head,r,dx,dy,info);
+                if(!i)stamp=caption;
+            }
+            if(stamp){
+                try{
+                    var data=s.remember?pack(s):recordKey(s)+"off";
+                    stamp.note=data;
+                    if(s.remember && (!data || stamp.note!==data))note(s,"Не удалось запомнить выбор. Комплект создан.");
+                }catch(_){if(s.remember)note(s,"Настройки не сохранились. Комплект создан.");}
+            }
+            tick(progress,jobs.length+1,"Готово"); done=true;
+            lastContext=""; return {start:start+1,end:start+jobs.length,created:tx.spots.length};
+        } finally {
+            var warn=[];
+            if(!done){
+                try{if(tx.layer)tx.layer.remove();}catch(_){warn.push("слой");}
+                try{removeBoards(start);}catch(_){warn.push("области");}
+                for(i=tx.spots.length-1;i>=0;i--)try{tx.spots[i].remove();}catch(_){warn.push("образец");}
+            }
+            if(!restoreLocks())warn.push("блокировки");
+            try{doc.activeLayer=ol;}catch(_){}
+            try{doc.artboards.setActiveArtboardIndex(view);}catch(_){}
+            stopProgress(progress);
+            if(warn.length) alert("Проверьте документ. Восстановлены не все элементы ("+warn.join(", ")+").",TITLE);
+        }
+    }
+
+    function row(box) {var g=box.add("group");g.orientation="row";g.alignChildren=["left","center"];g.spacing=7;return g;}
+    function col(box) {var g=box.add("group");g.orientation="column";g.alignChildren="fill";g.spacing=6;return g;}
+    function fixed(q,x,y){q.preferredSize=[x,y];return q;}
+    function st(g,t,x){var a=g.add("statictext",undefined,t);if(x)a.preferredSize.width=x;return a;}
+    function multi(g,t,x,y){return fixed(g.add("statictext",undefined,t,{multiline:true}),x,y);}
+    function btn(g,t,width,fn) {
+        var b=fixed(g.add("button",undefined,t),width,27);b.onClick=fn;return b;
+    }
+    function check(g,t,v){var a=g.add("checkbox",undefined,t);a.value=!!v;return a;}
+    function thumbnail(s) {
+        if(s.tried)return s.img;
+        s.tried=true;
+        var b=s.focus;
+        try{
+            var f=new File(Folder.temp.fsName+"/LabelPlates_"+(new Date().getTime())+"_"+Math.floor(Math.random()*1000000)+".png");
+            var o=new ImageCaptureOptions();
+            o.resolution=Math.min(300,Math.max(72,72*700/Math.max(w(b),h(b))));
+            o.antiAliasing=true; o.transparency=false;
+            tempFiles.push(f);doc.imageCapture(f,b,o);
+            if(f.exists) s.img=ScriptUI.newImage(f);
+        }catch(_){}
+        return s.img;
+    }
+    function drawSelection(q,s,picks,focus,img) {
+        var g=q.graphics,W=q.size.width,H=q.size.height,b=s.focus;
+        var scale=Math.min((W-14)/Math.max(w(b),1),(H-14)/Math.max(h(b),1)),
+            x0=(W-w(b)*scale)/2,y0=(H-h(b)*scale)/2;
+        function box(bd,color,thick,fill){
+            var v=narrow(b,bd);
+            if(w(v)<0 || h(v)<0)return;
+            var x=x0+(v[0]-b[0])*scale,y=y0+(b[1]-v[1])*scale;
+            g.newPath();g.rectPath(x,y,Math.max(1,w(v)*scale),Math.max(1,h(v)*scale));
+            if(fill) g.fillPath(g.newBrush(g.BrushType.SOLID_COLOR,color));
+            else g.strokePath(g.newPen(g.PenType.SOLID_COLOR,color,thick));
+        }
+        box(b,[1,1,1,1],1,true);
+        if(img)try{g.drawImage(img,x0,y0,w(b)*scale,h(b)*scale);}catch(_){img=null;}
+        box(b,[0.65,0.68,0.70,1],1,false);
+        for(var i=0;i<s.choices.length;i++){
+            var n=s.choices[i];
+            if(!img)box(n.b,[0.81,0.83,0.86,1],1,false);
+            if(picks[n.token])box(n.b,[0,0.49,0.28,1],2,false);
+        }
+        if(focus)box(focus.b,[0.9,0.07,0.33,1],2.5,false);
+    }
+    function picker(s,j) {
+        var picks=dictCopy(j.marks),initial=dictCopy(j.auto),focus=null,img=thumbnail(s),changed=!!j.edited;
+        var u=new Window("dialog","Маска  /  "+j.title);
+        u.orientation="column";u.alignChildren="fill";u.margins=15;u.spacing=10;
+        st(u,"Отметьте объекты для «"+truncateText(j.title,48)+"». Кнопка справа от строки показывает объект на схеме.");
+        var main=row(u);main.alignChildren=["left","top"];main.spacing=16;
+        var left=col(main),right=col(main),tools=row(left); st(tools,"Поиск");
+        var search=fixed(tools.add("edittext",undefined,""),242,25),only=check(tools,"Отмеченные",false);
+        search.helpTip="Часть текста, имя слоя, название краски или размер";
+        var list=col(left);list.spacing=2;
+        var filtered=[],page=0,size=9,rows=[],i;
+        for(i=0;i<s.choices.length;i++) if(!s.choices[i].desc)describe(s.choices[i],s);
+        var ordered=s.choices.slice(0);
+        ordered.sort(function(a,b){
+            var x=(a.sel?0:picks[a.token]?1:a.friendly?2:3),y=(b.sel?0:picks[b.token]?1:b.friendly?2:3);
+            return x-y || (b.b[1]-a.b[1]) || (a.b[0]-b.b[0]) || a.num-b.num;
+        });
+        function oneLine() {
+            var a=row(list),c=fixed(check(a," ",false),406,25);
+            var view=btn(a,"Где",52,function(){focus=c.node;refresh();});
+            c.onClick=function(){
+                if(!this.node)return;
+                focus=this.node;
+                picks[this.node.token]=this.value?2:0;changed=true;
+                refresh();
+            };
+            rows.push({c:c,v:view});
+        }
+        for(i=0;i<size;i++)oneLine();
+        var nav=row(left);var prev=btn(nav,"‹ Назад",82,function(){page--;render();});
+        var stat=st(nav,"",155);
+        var next=btn(nav,"Далее ›",82,function(){page++;render();});
+        btn(nav,"Все найденные",126,function(){
+            for(var k=0;k<filtered.length;k++) if(!picks[filtered[k].token])picks[filtered[k].token]=2;
+            changed=true;render();
+        });
+        var preview=fixed(right.add("panel"),292,238);
+        preview.onDraw=function(){try{drawSelection(this,s,picks,focus,img);}catch(_){}};
+        var desc=multi(right,"",292,60);
+        st(right,"Зелёный — выбрано. Розовый — фокус.",292);
+        var actions=row(u);
+        var sel=btn(actions,"Из выделения Illustrator",188,function(){
+            picks={}; for(var k=0;k<ordered.length;k++)if(ordered[k].sel)picks[ordered[k].token]=2;
+            changed=true;focus=null;search.text="";only.value=true;page=0;render();
+        });
+        var ns=0;for(i=0;i<ordered.length;i++)if(ordered[i].sel)ns++;
+        sel.enabled=!!ns;sel.helpTip="Заменяет галочки текущим выделением на исходной области. Для фото выберите обтравочную группу.";
+        btn(actions,"Автовыбор",114,function(){
+            picks=dictCopy(initial); changed=false;focus=null;only.value=false;search.text="";page=0;render();
+        });
+        btn(actions,"Снять все",103,function(){picks={};focus=null;changed=true;only.value=false;render();});
+        st(actions,"Фотографии отмечайте по контуру обтравки.");
+        var foot=row(u),countText=st(foot,"",439);
+        foot.add("button",undefined,"Отмена",{name:"cancel"});
+        var apply=fixed(foot.add("button",undefined,"Применить маску",{name:"ok"}),190,30);
+        function refresh(){
+            var total=count(picks);countText.text="Отмечено объектов  ·  "+total;
+            apply.enabled=total>0;
+            desc.text=focus ? truncateText(focus.title,34)+"\n"+truncateText(focus.layer,35)+"\n"+focus.sz+"    X "+mm(focus.b[0]-s.focus[0])+"    Y "+mm(s.focus[1]-focus.b[1]) :
+                img?"Показана исходная этикетка.\nНажмите «Где» для проверки объекта.":"Схема габаритов объектов.\nНажмите «Где» для проверки.";
+            try{preview.visible=false;preview.visible=true;preview.notify("onDraw");}catch(_){}
+            try{u.update();}catch(_){}
+        }
+        function render(){
+            filtered=[];
+            var q=clean(search.text).toLowerCase(),k,n,L;
+            for(k=0;k<ordered.length;k++){
+                n=ordered[k];if(only.value && !picks[n.token])continue;
+                if(q && n.search.indexOf(q)<0 && key(n.search).indexOf(key(q))<0)continue;
+                filtered.push(n);
+            }
+            var pages=Math.max(1,Math.ceil(filtered.length/size));page=Math.max(0,Math.min(pages-1,page));
+            for(k=0;k<size;k++){
+                n=filtered[page*size+k];L=rows[k];
+                L.c.node=n; L.c.enabled=L.v.enabled=!!n; L.c.value=n?!!picks[n.token]:false;
+                L.c.text=n?truncateText(n.desc,57):" "; L.c.helpTip=n?n.hint:"";
+            }
+            prev.enabled=page>0;next.enabled=page+1<pages;
+            stat.text=(page+1)+" / "+pages+"     Найдено "+filtered.length; refresh();
+        }
+        search.onChanging=only.onClick=function(){page=0;render();};
+        u.onShow=function(){render();};
+        render();u.center();
+        if(u.show()===1 && count(picks)){j.marks=picks;j.edited=changed;j.on=true;return true;}
+        return false;
+    }
+
+    function infoLine(s,j) {
+        var c=jobCount(s,j);
+        if(j.id===PROCESS) return s.onlyImages?"Только изображения   ·   "+s.images:"Фото "+s.images+"    Прочие объекты "+(j.used-s.images);
+        if(!c) return j.kind?"Укажите объекты":"Нет объектов";
+        if(j.kind) return (j.edited?"Ваш выбор":j.used?"По краске":s.preset&&s.preset[j.kind]?"Образец 8244":"По имени")+"   ·   "+c;
+        return (j.declared?"По легенде":"По макету")+"   ·   "+c;
+    }
+    function addMask(s) {
+        var x=new Window("dialog","Дополнительная маска");x.alignChildren="fill";
+        st(x,"Название технологии или плашечной краски");
+        var name=fixed(x.add("edittext",undefined,""),360,26);name.active=true;
+        var choices=["Новая маска"],id;
+        for(id in s.inks)if(s.inks.hasOwnProperty(id)&&s.inks[id].sp){choices.push(s.inks[id].name);}
+        var select=x.add("dropdownlist",undefined,choices);select.selection=0;
+        select.onChange=function(){if(this.selection&&this.selection.index)name.text=this.selection.text;};
+        multi(x,"Если такого образца ещё нет, при сборке появится новая плашечная краска. Её экранный цвет условный.",366,48);
+        var buttons=row(x);buttons.add("button",undefined,"Отмена",{name:"cancel"});buttons.add("button",undefined,"Выбрать объекты",{name:"ok"});
+        if(x.show()!==1)return;
+        var n=clean(name.text);
+        if(!n || n.length>70 || isGuide(n) || key(n)==="cmyk"){alert("Укажите уникальное название маски до 70 знаков.");return;}
+        for(var i=0;i<s.jobs.length;i++) if(key(s.jobs[i].title)===key(n) || key(idTitle(s,s.jobs[i].id))===key(n)){
+            if(s.jobs[i].kind)picker(s,s.jobs[i]);
+            else alert("Краска уже есть в списке. Для отдельной маски задайте новое имя.");
+            return;
+        }
+        id=s.inks["S:"+n]?"S:"+n:s.alias["$"+key(n)];
+        if(!id||id==="?")id="M:"+key(n);
+        var j=makeJob(s,id,n,"custom");j.custom=true;
+        if(!picker(s,j))s.jobs.pop();
+        s.jobs.sort(jobsort);
+    }
+    function dialog(s) {
+        var win=new Window("dialog",TITLE+"   /   Illustrator");
+        win.orientation="column";win.alignChildren="fill";win.margins=15;win.spacing=9;
+        var src=row(win),labels=[],i;
+        for(i=0;i<doc.artboards.length;i++)labels.push((i+1)+"   "+doc.artboards[i].name);
+        st(src,"Исходник",72);
+        var ab=fixed(src.add("dropdownlist",undefined,labels),336,27);ab.selection=s.idx;
+        st(src,s.preset?"Этикетка    136 × 107 мм":s.cut?"Контур    "+mm(w(s.cut))+" × "+mm(h(s.cut))+" мм":"Без линии реза",212);
+        var caption=st(win,s.leaves.length? (s.saved?"Загружен ваш выбор из файла.  ":s.preset?"Макет 8244   /   Маски по размерам и положению.  ":"")+
+               "Проверьте галочки и нажмите «Собрать».":"Здесь не найдена этикетка. Выберите другую область сверху.",638);
+        var panel=win.add("panel",undefined,"Монтажные области");panel.alignChildren="fill";panel.margins=[12,15,12,10];panel.spacing=4;
+        var size=7,rows=[],page=0,result=null;
+        function oneRow(){
+            var g=row(panel);
+            var choice=fixed(check(g," ",false),260,27);
+            var msg=st(g,"",204);
+            var edit=btn(g,"Объекты…",121,function(){if(choice.job){picker(s,choice.job);display();}});
+            choice.onClick=function(){
+                var j=this.job;if(!j)return;
+                j.on=this.value;
+                if(j.on && j.kind && !count(j.marks)){
+                    if(!picker(s,j))j.on=false;
+                }
+                display();
+            };
+            rows.push({c:choice,m:msg,e:edit});
+        }
+        for(i=0;i<size;i++)oneRow();
+        var nav=row(panel);var prev=btn(nav,"‹",40,function(){page--;display();});
+        var stat=st(nav,"",78);var next=btn(nav,"›",40,function(){page++;display();});
+        btn(nav,"Все готовые",115,function(){
+            for(var k=0;k<s.jobs.length;k++) s.jobs[k].on=jobCount(s,s.jobs[k])>0;display();
+        });
+        btn(nav,"Снять все",102,function(){
+            for(var k=0;k<s.jobs.length;k++)s.jobs[k].on=false;display();
+        });
+        var add=btn(nav,"+ Своя маска",151,function(){addMask(s);page=Math.floor((s.jobs.length-1)/size);display();});
+        add.enabled=!!s.choices.length;
+        var opts=win.add("panel",undefined,"Оформление");opts.margins=[12,15,12,10];opts.alignChildren="fill";
+        var line=row(opts);
+        var head=check(line,"Шапка из макета",s.useHead),dim=check(line,"Размеры",s.useDim),die=check(line,"Линия реза",s.useDie);
+        head.enabled=!!s.head.length;dim.enabled=!!s.dim.length;die.enabled=!!s.die.length;
+        head.helpTip="Если снять галочку, над этикеткой будет новая легенда только с выбранными красками.";
+        line.spacing=18;
+        var remember=check(line,"Запомнить выбор в AI",true);
+        line=row(opts);line.spacing=16;
+        var ko=check(line,"Сохранить белую выворотку",s.knockout),photo=check(line,"В CMYK только изображения",s.onlyImages);
+        ko.helpTip="Сохраняет белые объекты поверх плашки по пересечению их габаритов. Проверьте результат.";
+        photo.onClick=function(){s.onlyImages=this.value;display();};
+        var msg=multi(win,"",630,36),foot=row(win);
+        var help=btn(foot,"Справка",102,function(){
+            alert("«Этикетка» — исходная монтажная область.\n\nСлои «Шапка макета», «Размеры этикетки» и «Линия реза» копируются целиком в пределах исходной области. Снимите галочку шапки для новой легенды.\n\nДля выборочного покрытия нажмите «Объекты…». Поиск принимает часть текста, цвет, слой или размер. Для фото укажите контур маски. Можно заранее выделить элементы в Illustrator.\n\nВ таблице показано число объектов. Первый экземпляр макета не меняется. Каждый запуск добавляет новый комплект.\n\nПодписи и шапка остаются цветными. Проверьте связи, шрифты, выворотки и наложения.",TITLE);
+        });
+        var warn=btn(foot,"Проверка",123,function(){alert(s.warnings.join("\n\n")||"Предупреждений при анализе нет.",TITLE);});
+        warn.enabled=s.warnings.length>0;
+        var reset=btn(foot,"Сбросить",108,function(){result={idx:s.idx,reset:true};win.close(2);});
+        foot.add("button",undefined,"Отмена",{name:"cancel"});
+        var go=fixed(foot.add("button",undefined,"Собрать"),187,33);
+        win.defaultElement=go;
+        function display(){
+            var m=Math.max(1,Math.ceil(s.jobs.length/size)),j,r;
+            page=Math.max(0,Math.min(m-1,page));
+            for(var k=0;k<size;k++){
+                r=rows[k];j=s.jobs[page*size+k];
+                r.c.job=j;r.c.text=j?truncateText(j.title,34):" ";r.c.value=j?j.on:false;
+                r.c.enabled=!!(j && (j.kind?s.choices.length:jobCount(s,j)>0 || j.on));
+                r.c.helpTip=j?j.title+(j.ink.sp?"\nОбразец «"+j.ink.sp.name+"»":j.kind&&!j.ink.col?"\nБудет создан новый образец":""):"";
+                r.m.text=j?infoLine(s,j):"";
+                r.e.visible=!!(j&&j.kind);r.e.enabled=!!s.choices.length;
+            }
+            prev.enabled=page>0;next.enabled=page+1<m;stat.text="  "+(page+1)+"  /  "+m;
+            var a=picked(s),ready=!!a.length,reason="";
+            for(k=0;k<a.length;k++)if(!jobCount(s,a[k])) {ready=false;reason="Нужны объекты для «"+a[k].title+"».";}
+            if(s.linked){ready=false;reason="Есть связанный текст. Для разбора нужна отдельная текстовая рамка.";}
+            go.text="Собрать   ·   "+a.length;go.enabled=ready;
+            msg.text=(reason || "Новые области будут добавлены справа или ниже. Исходные области сохранятся.")+"\n"+
+                (s.warnings.length?"Проверка ("+s.warnings.length+")    "+truncateText(s.warnings[0],76):head.value?"Шапка и подписи останутся цветными.":"Над этикеткой появится легенда выбранных красок.");
+        }
+        head.onClick=display;
+        ab.onChange=function(){if(this.selection && this.selection.index!==s.idx){result={idx:this.selection.index};win.close(2);}};
+        go.onClick=function(){
+            if(!go.enabled)return;
+            s.useHead=head.value;s.useDie=die.value;s.useDim=dim.value;
+            s.knockout=ko.value;s.remember=remember.value;
+            result={run:true};win.close(1);
+        };
+        display();win.center();win.show();return result;
+    }
+
+    function firstBoard(){
+        var a=doc.artboards,v=a.getActiveArtboardIndex(),exact=-1;
+        if(/^(этикетка|label|master|исходник|оригинал)$/.test(key(a[v].name)))return v;
+        for(var i=0;i<a.length;i++){
+            if(/^(этикетка|label|master|исходник|оригинал)$/.test(key(a[i].name))){exact=i;break;}
+        }
+        return exact>=0 ? exact : v;
+    }
+    function run(){
+        if(!app.documents.length){alert("Откройте макет в Illustrator и запустите скрипт ещё раз.",TITLE);return;}
+        doc=app.activeDocument;
+        var old=app.coordinateSystem, choice={idx:firstBoard()},s,jobs,progress,data,done;
+        try{
+            app.coordinateSystem=CoordinateSystem.DOCUMENTCOORDINATESYSTEM;
+            while(choice){
+                progress=makeProgress(TITLE,3); lastContext="Анализ макета";
+                try{
+                    tick(progress,1,"Читаю шапку, краски и текст…");
+                    s=scan(choice.idx);
+                    tick(progress,2,"Проверяю маски…");
+                    if(!choice.reset)try{s.saved=recall(s,retrieve(s));}catch(_){note(s,"Сохранённые отметки недоступны. Сверьте выбор.");}
+                    if(doc.documentColorSpace!==DocumentColorSpace.CMYK)note(s,"Документ в RGB. Проверьте преобразование в CMYK.");
+                }finally{stopProgress(progress);}
+                lastContext="Настройки разбора";
+                choice=dialog(s);
+                if(choice && choice.run){
+                    jobs=picked(s);
+                    if(!jobs.length)return;
+                    done=assemble(s,jobs);
+                    var lines=["Готово. Новые монтажные области "+done.start+"–"+done.end+"."];
+                    for(var k=0;k<jobs.length && k<12;k++)lines.push((done.start+k)+"    "+jobs[k].title);
+                    if(done.created)lines.push("\nДобавлены плашечные образцы ("+done.created+"). Проверьте их названия и условные цвета.");
+                    if(s.warnings.length)lines.push("\n"+s.warnings.slice(0,5).join("\n"));
+                    lines.push("\nСверьте маски, выворотку и связи. Сохраните результат через «Сохранить как…».");
+                    alert(lines.join("\n"),TITLE);return;
+                }
+            }
+        }finally{
+            try{app.coordinateSystem=old;}catch(_){}
+            restoreLocks();
+            for(var i=0;i<tempFiles.length;i++)try{if(tempFiles[i].exists)tempFiles[i].remove();}catch(_){}
+        }
+    }
+    try{run();}
+    catch(error){alert("Сборка остановлена.\n"+(lastContext?lastContext+"\n":"")+fmt(error),TITLE);}
+}());
