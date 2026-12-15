@@ -1,5 +1,5 @@
 ﻿#target illustrator
-/* Label Plates 1.1.0 | Разбор этикетки | Adobe Illustrator, ExtendScript ES3
+/* Label Plates 1.1.1 | Разбор этикетки | Adobe Illustrator, ExtendScript ES3
    Local only. Never saves the document. Source artwork is read, not repainted.
    The 8244 mask profile records geometry relative to the label cut, in points. */
 (function () {
@@ -139,9 +139,15 @@
         if(header) return id;
         return s.flat[id] || PROCESS;
     }
+    function processName(text) {
+        return /^[cс][mм][yуи][kк]$/.test(key(text));
+    }
     function idTitle(s,id) {
-        if (s.inks[id]) return s.inks[id].name;
-        return id===PROCESS ? "CMYK" : id===PAPER ? "Бумага" : id===TECH ? "Тех. метка" : "";
+        if(id===PROCESS)return "CMYK";
+        if(id===PAPER)return "Бумага";
+        if(id===TECH || id===BAD)return "";
+        if(s.inks[id])return s.inks[id].name;
+        return "";
     }
 
     function pathOf(x) {
@@ -317,7 +323,7 @@
             word=s.words[i]; t=word.text; k=key(t);
             if(k==="8244") s.sku=true;
             if(!k || isGuide(t) || role(t) || /^(размер|прозрачн|границы|size|артикул)/.test(k))continue;
-            if(k==="cmyk"||k==="смук"||k==="смик"){s.declared[PROCESS]="CMYK";continue;}
+            if(processName(t)){s.declared[PROCESS]="CMYK";continue;}
             if(t.length>68)continue;
             id=s.inks["S:"+t] ? "S:"+t : s.alias["$"+k];
             if(id==="?"){note(s,"Несколько похожих красок для «"+t+"». Сверьте имена.");id="";}
@@ -678,12 +684,18 @@
         for(id in s.declared) if(s.declared.hasOwnProperty(id)) all[id]=true;
         for(id in s.used) if(s.used.hasOwnProperty(id)) all[id]=true;
         for(id in all) if(all.hasOwnProperty(id)){
+            // The process plate has a fixed name independent of header or swatch text.
+            if(id===TECH || id===PAPER || id===BAD)continue;
+            if(id===PROCESS){
+                makeJob(s,PROCESS,"CMYK","");
+                continue;
+            }
             t=s.declared[id]||idTitle(s,id); kind=finish(t)||finish(idTitle(s,id));
             if(!kind && id.indexOf("M:")===0) {
                 kind="assign";
                 note(s,"Для «"+t+"» не найден образец. Назначьте объекты или проверьте имя краски.");
             }
-            if(!kind && !s.used[id] && id!==PROCESS) kind="assign";
+            if(!kind && !s.used[id]) kind="assign";
             j=makeJob(s,id,t,kind);
             if(kind) seen[kind]=true;
         }
@@ -900,10 +912,10 @@
         if(!total)fail("Для «"+j.title+"» не найдено видимых объектов.");
     }
     function inkFor(j,tx) {
+        if(j.id===PROCESS) return null;
         var ink=j.ink;
         if(ink.sp) return spotPaint(ink.sp);
         if(ink.col) return ink.col;
-        if(j.id===PROCESS) return null;
         var old;
         try{old=doc.swatches.getByName(j.title);}catch(_){}
         if(old && old.color.typename==="SpotColor" && old.color.spot.colorType===ColorModel.SPOT) return old.color;
@@ -1029,6 +1041,8 @@
         for(i=1;i<a.length;i++){
             b=a[i].split("~"); if(b.length!==6)continue;
             id=decodeURIComponent(b[0]);j=map[id];t=decodeURIComponent(b[3]);
+            if(id===TECH || id===PAPER || id===BAD)continue;
+            if(!j && (id===PROCESS || isGuide(t) || processName(t)))continue;
             if(!j && id.indexOf("M:")===0) {
                 for(var ix=0;ix<s.jobs.length;ix++) if(key(t)===key(s.jobs[ix].title)&&s.jobs[ix].kind)j=s.jobs[ix];
             }
@@ -1531,7 +1545,7 @@
         var buttons=row(x);buttons.add("button",undefined,"Отмена",{name:"cancel"});buttons.add("button",undefined,"Выбрать объекты",{name:"ok"});
         if(x.show()!==1)return;
         var n=clean(name.text);
-        if(!n || n.length>70 || isGuide(n) || key(n)==="cmyk"){alert("Укажите уникальное название маски до 70 знаков.");return;}
+        if(!n || n.length>70 || isGuide(n) || processName(n)){alert("Укажите уникальное название маски до 70 знаков.");return;}
         for(var i=0;i<s.jobs.length;i++) if(key(s.jobs[i].title)===key(n) || key(idTitle(s,s.jobs[i].id))===key(n)){
             if(s.jobs[i].kind)picker(s,s.jobs[i]);
             else alert("Краска уже есть в списке. Для отдельной маски задайте новое имя.");
@@ -1544,7 +1558,7 @@
         s.jobs.sort(jobsort);
     }
     function dialog(s) {
-        var win=new Window("dialog",TITLE+"   /   1.1.0");
+        var win=new Window("dialog",TITLE+"   /   1.1.1");
         win.orientation="column";win.alignChildren="fill";win.margins=15;win.spacing=9;
         var src=row(win),labels=[],i;
         for(i=0;i<doc.artboards.length;i++)labels.push((i+1)+"   "+doc.artboards[i].name);
