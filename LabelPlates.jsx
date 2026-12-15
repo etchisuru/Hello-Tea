@@ -1,5 +1,5 @@
 ﻿#target illustrator
-/* Label Plates 1.0 | Разбор этикетки | Adobe Illustrator, ExtendScript ES3
+/* Label Plates 1.0.1 | Разбор этикетки | Adobe Illustrator, ExtendScript ES3
    Local only. Never saves the document. Source artwork is read, not repainted.
    The 8244 mask profile records geometry relative to the label cut, in points. */
 (function () {
@@ -257,9 +257,23 @@
         if(!id||id===TECH||id===BAD||id===PAPER) return;
         n.ids[id]=true;
     }
+    // Illustrator may return a host object even for an unused thread port.
+    // Count frames in the story, and never gate the whole document on one frame.
+    function storySize(frame) {
+        return val(val(val(frame,"story",null),"textFrames",null),"length",0);
+    }
+    function lineContents(frame) {
+        var lines=frame.lines, parts=[];
+        for(var i=0;i<lines.length;i++)parts.push(String(lines[i].contents));
+        return parts.join("\u0000");
+    }
     function readText(n,s) {
         var a=n.x,chars=a.characters,N=chars.length,i,r=null;
-        if(val(a,"nextFrame",null)||val(a,"previousFrame",null)) s.linked=true;
+        n.threaded=storySize(a)>1;
+        if(n.threaded) {
+            n.lineText=lineContents(a);
+            note(s,"Связанные рамки будут проверены при копировании. Разгруппировка не нужна.");
+        }
         n.text=String(a.contents); n.len=N; n.runs=[];
         for(i=0;i<N;i++){
             var c=chars[i], attr=c.characterAttributes, f=colorId(val(attr,"fillColor",null),s,false), z=colorId(val(attr,"strokeColor",null),s,false);
@@ -558,8 +572,12 @@
     }
     function separateText(copy,m,j) {
         var n=m.n;
-        if(copy.characters.length!==n.len||copy.contents!==n.text)
-            fail("После копирования изменилась длина текста «"+truncateText(n.text,26)+"». Проверьте связанные рамки.");
+        var size=storySize(copy), where="«"+truncateText(n.text,36)+"» (слой «"+n.layer+"»)";
+        if(size>1 || (n.threaded && size!==1))
+            fail("Не удалось получить независимую копию рамки "+where+". Проверьте перетекание текста между рамками. Разгруппировка не нужна.");
+        if(copy.characters.length!==n.len || copy.contents!==n.text ||
+            (n.threaded && lineContents(copy)!==n.lineText))
+            fail("После копирования изменился текст или переносы в рамке "+where+". Проверьте перетекание текста и шрифты.");
         var no=new NoColor(),i,r,fill,stroke;
         var lineCount=copy.lines.length;
         for(i=n.runs.length-1;i>=0;i--){
@@ -568,7 +586,8 @@
             if(r.z) stroke=m.paint ? j.paint : keepColor(r.z,m,j)?null:no;
             span(copy,r.a,r.e,fill,stroke);
         }
-        if(copy.contents!==n.text || copy.characters.length!==n.len || copy.lines.length!==lineCount)
+        if(copy.contents!==n.text || copy.characters.length!==n.len || copy.lines.length!==lineCount ||
+            (n.threaded && lineContents(copy)!==n.lineText))
             fail("Изменился перенос в тексте «"+truncateText(n.text,28)+"». Проверьте наличие шрифта.");
     }
     function uninkClip(item) {
@@ -1051,7 +1070,7 @@
         s.jobs.sort(jobsort);
     }
     function dialog(s) {
-        var win=new Window("dialog",TITLE+"   /   Illustrator");
+        var win=new Window("dialog",TITLE+"   /   1.0.1");
         win.orientation="column";win.alignChildren="fill";win.margins=15;win.spacing=9;
         var src=row(win),labels=[],i;
         for(i=0;i<doc.artboards.length;i++)labels.push((i+1)+"   "+doc.artboards[i].name);
@@ -1123,7 +1142,7 @@
             prev.enabled=page>0;next.enabled=page+1<m;stat.text="  "+(page+1)+"  /  "+m;
             var a=picked(s),ready=!!a.length,reason="";
             for(k=0;k<a.length;k++)if(!jobCount(s,a[k])) {ready=false;reason="Нужны объекты для «"+a[k].title+"».";}
-            if(s.linked){ready=false;reason="Есть связанный текст. Для разбора нужна отдельная текстовая рамка.";}
+            if(!a.length)reason="Отметьте хотя бы одну краску или маску.";
             go.text="Собрать   ·   "+a.length;go.enabled=ready;
             msg.text=(reason || "Новые области будут добавлены справа или ниже. Исходные области сохранятся.")+"\n"+
                 (s.warnings.length?"Проверка ("+s.warnings.length+")    "+truncateText(s.warnings[0],76):head.value?"Шапка и подписи останутся цветными.":"Над этикеткой появится легенда выбранных красок.");
