@@ -1,5 +1,5 @@
 ﻿#target illustrator
-/* Label Plates 1.0.3 | Разбор этикетки | Adobe Illustrator, ExtendScript ES3
+/* Label Plates 1.0.4 | Разбор этикетки | Adobe Illustrator, ExtendScript ES3
    Local only. Never saves the document. Source artwork is read, not repainted.
    The 8244 mask profile records geometry relative to the label cut, in points. */
 (function () {
@@ -145,8 +145,14 @@
     }
 
     function pathOf(x) {
-        return x.typename==="CompoundPathItem" ? (x.pathItems.length ? x.pathItems[0] : null) :
-            x.typename==="PathItem" ? x : null;
+        if(x.typename!=="CompoundPathItem")return x.typename==="PathItem"?x:null;
+        var a=x.pathItems,p,found=null;
+        for(var i=0;i<a.length;i++){
+            p=a[i];
+            if(val(p,"clipping",false))return p;
+            if(!found && (val(p,"filled",false)||val(p,"stroked",false)))found=p;
+        }
+        return found || (a.length?a[0]:null);
     }
     function clipOf(g) {
         if(g.typename!=="GroupItem" || !g.clipped) return null;
@@ -376,6 +382,142 @@
         for(var i=0;i<s.selected.length;i++) if(s.selected[i]===x) return true;
         return false;
     }
+    // Keep each compound intact. Holes can be listed before the painted outline.
+    function compoundInk(x,s) {
+        var list=x.pathItems,f="",z="",p,id,i,clip=false;
+        for(i=0;i<list.length;i++){
+            p=list[i];
+            if(val(p,"clipping",false))clip=true;
+            if(val(p,"filled",false)){
+                id=colorId(val(p,"fillColor",null),s,false);
+                if(id)f=f && f!==id?BAD:id;
+            }
+            if(val(p,"stroked",false)){
+                id=colorId(val(p,"strokeColor",null),s,false);
+                if(id)z=z && z!==id?BAD:id;
+            }
+        }
+        return {f:f,z:z,clip:clip};
+    }
+    // Read a live Appearance on an expendable duplicate. Never run a menu
+    // command on the source, or keep swatches from the temporary document.
+    function inspectAppearance(n,s,tmp) {
+        var layer=tmp.layers.add(),copy,p,id="",i,items,ink,colors,k;
+        var probe={inks:{},flat:s.flat,warnings:[]},stack=[];
+        try{
+            tmp.selection=null;
+            release(n.x);
+            copy=n.x.duplicate(layer,ElementPlacement.PLACEATEND);
+            if(!copy || copy===n.x || copy.parent!==layer)return "";
+            copy.locked=false;copy.selected=true;
+            if(app.activeDocument!==tmp || !tmp.selection || tmp.selection.length!==1)return "";
+            app.executeMenuCommand("expandStyle");
+            if(app.activeDocument!==tmp)return "";
+            stack.push(layer);
+            while(stack.length){
+                p=stack.pop();
+                if(p.typename!=="Layer" && p.hidden)continue;
+                if(p.typename==="Layer" || p.typename==="GroupItem"){
+                    items=p.pageItems;
+                    for(i=0;i<items.length;i++)stack.push(items[i]);
+                    continue;
+                }
+                if(p.typename==="CompoundPathItem")ink=compoundInk(p,probe);
+                else if(p.typename==="PathItem")ink={f:p.filled?colorId(p.fillColor,probe,false):"",
+                    z:p.stroked?colorId(p.strokeColor,probe,false):""};
+                else return BAD;
+                colors=[ink.f,ink.z];
+                for(k=0;k<2;k++){
+                    if(!colors[k])continue;
+                    if(id && id!==colors[k])return BAD;
+                    id=colors[k];
+                }
+            }
+            if(id && id!==PROCESS && id!==PAPER && id!==TECH && !s.inks[id])return BAD;
+            return id;
+        }finally{
+            try{layer.remove();}catch(_){}
+        }
+    }
+    function recoverAppearance(s) {
+        var pending=[],i,n,tmp=null,id,closed=true;
+        for(i=0;i<s.leaves.length;i++)if(s.leaves[i].unknown)pending.push(s.leaves[i]);
+        if(!pending.length)return;
+        lastContext="Проверка оформления составных контуров";
+        try{
+            try{tmp=app.documents.add(doc.documentColorSpace);}catch(_){return;}
+            if(!tmp || tmp===doc){tmp=null;return;}
+            for(i=0;i<pending.length;i++){
+                n=pending[i];id="";
+                try{id=inspectAppearance(n,s,tmp);}catch(_){}
+                if(!id)continue;
+                n.unknown=false;
+                if(id===BAD){n.uncertain=true;continue;}
+                n.f=id;n.appearance=true;n.inked=true;n.canMask=true;addPaint(n,s,id);
+            }
+        }finally{
+            if(tmp){
+                try{tmp.close(SaveOptions.DONOTSAVECHANGES);}catch(_){closed=false;}
+                try{doc.activate();}catch(_){}
+                if(!restoreLocks())fail("Проверьте блокировки исходных слоёв.");
+                if(!closed || app.activeDocument!==doc)fail("Не удалось вернуться из проверки оформления. Исходный макет не перекрашен.");
+            }
+        }
+    }
+    // If Illustrator cannot expose a compound's paint, retain the original
+    // appearance only with its own small, otherwise single-spot vector group.
+    function iconInk(group,s) {
+        var stack=[group],n,i,id="",k,missing=[];
+        if(group.clip || w(group.b)>12*MM || h(group.b)>12*MM)return;
+        while(stack.length){
+            n=stack.pop();
+            if(n.skip||n.fixed||n.clip||n.clipPath||n.uncertain)return;
+            if(n.type==="GroupItem"){
+                for(i=0;i<n.children.length;i++)stack.push(n.children[i]);
+            }else if(n.unknown)missing.push(n);
+            else {
+                if(n.type!=="PathItem" && n.type!=="CompoundPathItem")return;
+                if(!n.inked || n.inferred)return;
+                for(i=0;i<2;i++){
+                    k=i?n.z:n.f;
+                    if(!k)continue;
+                    if(k.indexOf("S:")!==0 || !s.inks[k] || finish(s.inks[k].name) || (id && id!==k))return;
+                    id=k;
+                }
+            }
+        }
+        if(!id || !missing.length)return;
+        for(i=0;i<missing.length;i++){
+            n=missing[i];n.f=id;n.unknown=false;n.inferred=true;n.inked=true;
+            addPaint(n,s,id);
+        }
+        note(s,"Для части значка краска определена по его одноцветной группе «"+idTitle(s,id)+"». Проверьте копию.");
+    }
+    function registerArtwork(s) {
+        var i,k,n,unresolved=0,g;
+        recoverAppearance(s);
+        for(i=0;i<s.leaves.length;i++){
+            n=s.leaves[i];
+            if(!n.unknown)continue;
+            for(g=n.owner;g && n.unknown;g=g.owner){
+                if(!g.checked){g.checked=true;iconInk(g,s);}
+            }
+        }
+        for(i=0;i<s.leaves.length;i++){
+            n=s.leaves[i];
+            if(n.unknown || n.uncertain)unresolved++;
+            if(n.canMask)s.choices.push(n);
+            for(k in n.ids) if(n.ids.hasOwnProperty(k)) {
+                s.used[k]=(s.used[k]||0)+1;
+                if(n.f===k||n.image) {
+                    if(!s.backgrounds[k])s.backgrounds[k]=[];
+                    s.backgrounds[k].push(n);
+                }
+            }
+            if(n.raster)s.images++;
+        }
+        if(unresolved)s.warnings.unshift("Составные контуры без однозначной краски пропущены ("+unresolved+"). Проверьте оформление значков в исходнике.");
+    }
     function tree(s,x,layer,chosen,clip,hidden,entry) {
         var t=x.typename, b=effective(x), name=clean(val(x,"name","")),p,i,g,k,child;
         var n={x:x,type:t,b:b,layer:layer,name:name,ids:{},children:[],uid:val(x,"uuid",""),sel:chosen||selected(x,s)};
@@ -392,14 +534,22 @@
                 child=tree(s,ch,next,n.sel,isClip,false,entry && entry.kids ? entry.kids[i] : null);
                 if (isClip)clipLeaf=child;
                 if (child.image && child.sel)chosenPhoto=true;
-                n.children.push(child);
+                child.owner=n;n.children.push(child);
             }
             if(clipLeaf && chosenPhoto)clipLeaf.sel=true;
             return n;
         }
         n.clipPath=!!clip;
         p=pathOf(x);
-        if(p){
+        if(t==="CompoundPathItem"){
+            var ink=compoundInk(x,s);
+            n.f=ink.f;n.z=ink.z;
+            if(n.f===BAD || n.z===BAD){n.uncertain=true;n.f=n.z="";}
+            n.inked=!!(n.f||n.z);
+            n.unknown=!n.inked && !n.uncertain && !clip && !ink.clip;
+            addPaint(n,s,n.f);addPaint(n,s,n.z);
+            n.canMask=n.inked||n.clipPath;
+        } else if(p){
             n.f=p.filled?colorId(p.fillColor,s,false):"";
             n.z=p.stroked?colorId(p.strokeColor,s,false):"";
             n.inked=!!(n.f||n.z);
@@ -420,15 +570,6 @@
         }
         n.num=s.leaves.length; n.token="n"+n.num;
         s.leaves.push(n);
-        if(n.canMask) s.choices.push(n);
-        for(k in n.ids) if(n.ids.hasOwnProperty(k)) {
-            s.used[k]=(s.used[k]||0)+1;
-            if(n.f===k||n.image) {
-                if(!s.backgrounds[k])s.backgrounds[k]=[];
-                s.backgrounds[k].push(n);
-            }
-        }
-        if(n.raster) s.images++;
         return n;
     }
     function validBounds(b) {
@@ -466,6 +607,8 @@
             lastContext="Объект слоя «"+entry.layer+"»";
             s.roots.push(tree(s,entry.x,entry.layer,false,false,false,entry));
         }
+        lastContext="";
+        registerArtwork(s);
         lastContext="";
         s.preset=profile8244(s);
         buildJobs(s);
@@ -706,6 +849,17 @@
         } else if(n.type==="TextFrame") {
             separateText(copy,m,j);
         } else if(!n.image) {
+            if(n.type==="CompoundPathItem" && !m.paint){
+                // Keep holes, winding, tint and live effects intact on a matching plate.
+                if((!n.f || keepColor(n.f,m,j)) && (!n.z || keepColor(n.z,m,j)))return;
+                var paths=copy.pathItems;
+                for(i=0;i<paths.length;i++){
+                    p=paths[i];
+                    if(p.filled && !keepColor(n.f,m,j))p.filled=false;
+                    if(p.stroked && !keepColor(n.z,m,j))p.stroked=false;
+                }
+                return;
+            }
             p=pathOf(copy);
             if(!p) fail("Не удалось получить контур.");
             if(m.paint){
@@ -1176,7 +1330,7 @@
         s.jobs.sort(jobsort);
     }
     function dialog(s) {
-        var win=new Window("dialog",TITLE+"   /   1.0.3");
+        var win=new Window("dialog",TITLE+"   /   1.0.4");
         win.orientation="column";win.alignChildren="fill";win.margins=15;win.spacing=9;
         var src=row(win),labels=[],i;
         for(i=0;i<doc.artboards.length;i++)labels.push((i+1)+"   "+doc.artboards[i].name);
