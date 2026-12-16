@@ -1,6 +1,6 @@
 ﻿#target illustrator
-/* Label Plates 1.1.2 | Разбор этикетки | Adobe Illustrator, ExtendScript ES3
-   Local only. Never saves the document. Source artwork is read, not repainted.
+/* Label Plates 1.2.0 | Разбор этикетки | Adobe Illustrator, ExtendScript ES3
+   Local only. Never saves the document. Only explicit Replace All edits source colors.
    The 8244 mask profile records geometry relative to the label cut, in points. */
 (function () {
     var TITLE = "Разбор этикетки", MARK = "LP1|", MM = 72 / 25.4, GAP = 60,
@@ -414,12 +414,13 @@
         }
         n.text=String(a.contents); n.len=N; n.runs=[];
         for(i=0;i<N;i++){
-            var c=chars[i], attr=c.characterAttributes, f=colorId(val(attr,"fillColor",null),s,false), z=colorId(val(attr,"strokeColor",null),s,false);
+            var c=chars[i],attr=c.characterAttributes,fc=val(attr,"fillColor",null),zc=val(attr,"strokeColor",null);
+            var f=colorId(fc,s,false),z=colorId(zc,s,false),fr=solidRef(s,fc,f),zr=solidRef(s,zc,z);
             var blank=/^[\s\u00ad\u200b\uFEFF]+$/.test(c.contents);
-            if(!r || r.f!==f || r.z!==z) {
-                r={a:i,e:i+1,f:f,z:z}; n.runs.push(r);
+            if(!r || r.f!==f || r.z!==z || r.fr!==fr || r.zr!==zr) {
+                r={a:i,e:i+1,f:f,z:z,fr:fr,zr:zr,printing:false}; n.runs.push(r);
             } else r.e=i+1;
-            if(!blank){addPaint(n,s,f); addPaint(n,s,z);}
+            if(!blank){r.printing=true;addPaint(n,s,f); addPaint(n,s,z);}
             if(f || z) n.inked=true;
         }
     }
@@ -554,6 +555,15 @@
             n=s.leaves[i];
             if(n.unknown || n.uncertain)unresolved++;
             if(n.canMask)s.choices.push(n);
+            recordColors(s,n);
+        }
+        indexArtwork(s);
+        if(unresolved)s.warnings.unshift("Составные контуры без однозначной краски пропущены ("+unresolved+"). Проверьте оформление значков в исходнике.");
+    }
+    function indexArtwork(s){
+        s.used={};s.backgrounds={};s.images=0;
+        for(var i=0;i<s.leaves.length;i++){
+            var n=s.leaves[i],k;
             for(k in n.ids) if(n.ids.hasOwnProperty(k)) {
                 s.used[k]=(s.used[k]||0)+1;
                 if(n.f===k||n.image) {
@@ -563,7 +573,6 @@
             }
             if(n.raster)s.images++;
         }
-        if(unresolved)s.warnings.unshift("Составные контуры без однозначной краски пропущены ("+unresolved+"). Проверьте оформление значков в исходнике.");
     }
     function tree(s,x,layer,chosen,clip,hidden,entry) {
         var t=x.typename, b=effective(x), name=clean(val(x,"name","")),p,i,g,k,child;
@@ -643,6 +652,7 @@
         var board=doc.artboards[idx],a=board.artboardRect;
         var s={idx:idx,name:board.name,rect:[a[0],a[1],a[2],a[3]],head:[],dim:[],die:[],outside:[],art:[],busy:[],page:[],parts:[],
             retryCut:retryCut,skippedBoxes:[],hiddenBoxes:[],
+            sources:{},refs:{},
             selected:[],sel:{},words:[],chips:[],declared:{},order:{},inks:{},flat:{},alias:{},warnings:[],
             leaves:[],choices:[],roots:[],images:0,used:{},backgrounds:{},jobs:[],onlyImages:false,knockout:true};
         var i,q=doc.selection;
@@ -684,6 +694,142 @@
         s.preset=profile8244(s);
         buildJobs(s);
         return s;
+    }
+
+    // Keep the exact source color alongside its plate. A CMYK plate may include
+    // many unrelated recipes, photographs and effects; only solids can be mapped.
+    function solidRef(s,c,id){
+        if(!c || !id || id===PAPER || id===TECH || id===BAD)return null;
+        var raw,tint=100;
+        if(c.typename==="SpotColor"){
+            raw=isProcessSpot(c.spot)?"G:"+c.spot.name:spotId(c.spot);
+            tint=val(c,"tint",100);
+        }else raw=flatKey(c);
+        if(!raw)return null;
+        var k=tint+"|"+raw;
+        if(!s.refs[k])s.refs[k]={raw:raw,base:id,tint:tint};
+        return s.refs[k];
+    }
+    function sourceName(id){
+        if(id.indexOf("S:")===0)return id.substr(2);
+        if(id.indexOf("G:")===0)return id.substr(2)+" (глобальный)";
+        var a=id.split(":"),values=a[2].split("/");
+        for(var i=0;i<values.length;i++)values[i]=String(Number(values[i])/100);
+        return a[1].replace(/Color$/,"")+"  "+values.join(" / ");
+    }
+    function recordSolid(s,n,ref){
+        if(!ref)return;
+        var id=ref.raw;
+        if(!s.sources[id])s.sources[id]={id:id,plate:ref.base,name:sourceName(id),total:0};
+        if(s.sources[id].last!==n){
+            s.sources[id].last=n;s.sources[id].total++;
+        }
+    }
+    function recordColors(s,n){
+        var i,p,r;
+        if(n.runs){
+            for(i=0;i<n.runs.length;i++){
+                r=n.runs[i];
+                if(r.printing){recordSolid(s,n,r.fr);recordSolid(s,n,r.zr);}
+            }
+            return;
+        }
+        if(n.image || n.unknown || n.uncertain || n.appearance || n.inferred)return;
+        var paths=n.type==="CompoundPathItem"?n.x.pathItems:[n.x];
+        for(i=0;i<paths.length;i++){
+            p=paths[i];
+            var fr=val(p,"filled",false)?solidRef(s,val(p,"fillColor",null),n.f):null;
+            var zr=val(p,"stroked",false)?solidRef(s,val(p,"strokeColor",null),n.z):null;
+            if(fr || zr){
+                if(!n.solids)n.solids=[];
+                n.solids.push({path:p,fr:fr,zr:zr});
+                recordSolid(s,n,fr);recordSolid(s,n,zr);
+            }
+        }
+    }
+    function targetSpot(s,id){
+        var ink=s.inks[id];
+        return !!(ink && ink.sp && ink.sp.colorType===ColorModel.SPOT && !isGuide(ink.sp.name));
+    }
+    function sourcesFor(s,id){
+        var a=[],k;
+        for(k in s.sources)if(s.sources.hasOwnProperty(k) && s.sources[k].plate===id)a.push(s.sources[k]);
+        a.sort(function(x,y){return y.total-x.total || (x.name<y.name?-1:1);});
+        return a;
+    }
+    function replacements(s,id,raw){
+        var plan={ops:[],total:0,text:0,shades:false},a=plan.ops,n,r,i,k,items,start;
+        function add(ref,stroke){
+            if(!ref || ref.base!==id || (raw && ref.raw!==raw))return;
+            if(ref.tint!==100)plan.shades=true;
+            a.push({n:n,r:r,ref:ref,prop:stroke?"strokeColor":"fillColor"});
+        }
+        for(i=0;i<s.leaves.length;i++){
+            n=s.leaves[i];items=n.solids || n.runs;
+            if(!items || !n.ids[id])continue;
+            start=a.length;
+            for(k=0;k<items.length;k++){
+                r=items[k];if(n.runs && !r.printing)continue;
+                add(r.fr,false);add(r.zr,true);
+            }
+            if(a.length>start){plan.total++;if(n.runs)plan.text++;}
+        }
+        return plan;
+    }
+    function readChannel(op,last){
+        var r=op.r;
+        if(r.path)return r.path[op.prop];
+        return op.n.x.characters[last?r.e-1:r.a].characterAttributes[op.prop];
+    }
+    function writeChannel(op,c){
+        if(op.r.path)op.r.path[op.prop]=c;
+        else span(op.n.x,op.r.a,op.r.e,op.prop==="fillColor"?c:null,op.prop==="strokeColor"?c:null);
+    }
+    function checkText(n){
+        if(n.runs && (n.x.characters.length!==n.len || String(n.x.contents)!==n.text ||
+            (n.threaded && lineContents(n.x)!==n.lineText)))fail("Изменился текст или его переносы.");
+    }
+    function checkSpot(c,id,tint){
+        if(!c || c.typename!=="SpotColor" || spotId(c.spot)!==id || !(Math.abs(c.tint-tint)<0.02))
+            fail("Illustrator не подтвердил новую краску.");
+    }
+    // The only operation that edits existing artwork. Snapshot every channel
+    // before writing, as paths in a compound can share appearance attributes.
+    function repaint(s,q){
+        if(!targetSpot(s,q.target) || q.target===q.id)fail("Выберите другую плашечную краску.");
+        var plan=replacements(s,q.id,q.raw),a=plan.ops,sp=s.inks[q.target].sp;
+        if(!plan.total || plan.total!==q.total)fail("Число совпадений изменилось. Проверьте макет ещё раз.");
+        var i,op,c,changed=0,error="",undoFailed=false,locked=true;
+        try{
+            for(i=0;i<a.length;i++){
+                op=a[i];
+                if(!i || op.n!==a[i-1].n)checkText(op.n);
+                op.old=readChannel(op,false);
+                if(solidRef(s,op.old,colorId(op.old,s,false))!==op.ref)fail("Исходный цвет изменился. Повторите анализ.");
+                op.tint=q.keep?op.ref.tint:100;
+            }
+            for(i=0;i<a.length;i++){
+                op=a[i];release(op.r.path||op.n.x);
+                c=spotPaint(sp);c.tint=op.tint;
+                changed=i+1;writeChannel(op,c);
+            }
+            for(i=0;i<a.length;i++){
+                op=a[i];checkSpot(readChannel(op,false),q.target,op.tint);
+                if(!op.r.path){
+                    checkSpot(readChannel(op,true),q.target,op.tint);
+                    if(!i || op.n!==a[i-1].n)checkText(op.n);
+                }
+            }
+        }catch(e){
+            error=fmt(e);
+            for(i=changed-1;i>=0;i--)try{
+                op=a[i];writeChannel(op,op.old);
+                c=readChannel(op,false);
+                if(solidRef(s,c,colorId(c,s,false))!==op.ref)undoFailed=true;
+            }catch(_){undoFailed=true;}
+        }finally{locked=restoreLocks();}
+        if(error)fail(error+"\n"+(undoFailed?"Восстановлены не все цвета. Проверьте оригинал перед сохранением.":changed?"Возвращены прежние цвета.":"Замена не выполнена.")+(locked?"":" Проверьте блокировки слоёв."));
+        return "Заменено объектов   "+plan.total+"   →   "+truncateText(sp.name,42)+(locked?"":"   ·   Проверьте блокировки");
     }
 
     function profile8244(s) {
@@ -852,7 +998,7 @@
         n.hint=title+"\n"+n.layer+"\n"+n.sz+"    X "+mm(n.b[0]-s.focus[0])+"    Y "+mm(s.focus[1]-n.b[1])+" мм";
     }
 
-    // Only temporarily release locks on ancestors that must be duplicated.
+    // Release locks temporarily for duplication or confirmed replacement.
     function release(x) {
         var a=x,parents=[],i;
         while(a && a.typename!=="Document" && a.typename!=="Application"){
@@ -1610,9 +1756,60 @@
         return false;
     }
 
+    function replaceDialog(s,j){
+        var list=sourcesFor(s,j.id),dest=[],id,i,labels=[],names=["Выберите плашку…"],result=null;
+        if(!list.length)return null;
+        for(id in s.inks)if(s.inks.hasOwnProperty(id) && id!==j.id && targetSpot(s,id))dest.push(id);
+        if(!dest.length){
+            alert("В документе нет другой плашечной краски. Добавьте её в «Образцы» как Spot Color и снова запустите скрипт.",TITLE);return null;
+        }
+        function rank(k){return typeof s.order[k]==="number"?s.order[k]:s.declared[k]?100000:200000;}
+        dest.sort(function(a,b){return rank(a)-rank(b)||(a<b?-1:1);});
+        var suggestion=0,matches=0;
+        for(i=0;i<dest.length;i++){
+            id=dest[i];
+            names.push(s.inks[id].sp.name+(s.declared[id]?"    ·    из шапки":""));
+            if(typeof s.order[id]==="number" && plateKey(s.inks[id].sp.name)===plateKey(j.ink.name||j.title)){
+                suggestion=i+1;matches++;
+            }
+        }
+        var win=new Window("dialog","Замена цвета   /   "+j.title);
+        win.alignChildren="fill";win.margins=18;win.spacing=9;
+        st(win,"Что заменить на исходной этикетке «"+truncateText(s.name,38)+"»",472);
+        if(list.length>1)labels.push("Все однотонные цвета этой строки (без изображений)");
+        for(i=0;i<list.length;i++)labels.push(list[i].name+"    ·    "+list[i].total);
+        var src=fixed(win.add("dropdownlist",undefined,labels),472,28);src.selection=0;
+        st(win,"Новая плашечная краска из «Образцов»");
+        var dst=fixed(win.add("dropdownlist",undefined,names),472,28);dst.selection=matches===1?suggestion:0;
+        var keep=check(win,"Сохранить оттенки плашек (иначе 100 %)",true);
+        var stats=multi(win,"",472,41);
+        multi(win,"Изменится оригинал, включая заблокированные объекты. Шапка, фото и градиенты сохранятся. «Отмена» в основном окне не вернёт прежний цвет.",472,54);
+        var buttons=row(win);buttons.alignment="right";
+        var cancel=buttons.add("button",undefined,"Отмена",{name:"cancel"});
+        var apply=fixed(buttons.add("button",undefined,"Заменить все"),201,31);
+        var raw,plan;
+        function update(){
+            var ix=src.selection?src.selection.index:0;
+            raw=list.length===1?list[0].id:ix?list[ix-1].id:"";
+            plan=replacements(s,j.id,raw);
+            keep.enabled=plan.shades;
+            stats.text="Объектов для замены   "+plan.total+"    ·    Из них текстовых рамок   "+plan.text+
+                "\nОстанется без изменений в этой строке   "+Math.max(0,j.used-plan.total);
+            apply.text="Заменить все   ·   "+plan.total;
+            apply.enabled=!!(plan.total && dst.selection && dst.selection.index>0);
+        }
+        src.onChange=dst.onChange=update;
+        apply.onClick=function(){
+            if(!apply.enabled)return;
+            result={id:j.id,raw:raw,target:dest[dst.selection.index-1],keep:keep.value,total:plan.total};
+            win.close(1);
+        };
+        update();win.center();win.show();return result;
+    }
+
     function infoLine(s,j) {
         var c=jobCount(s,j);
-        if(j.id===PROCESS) return s.onlyImages?"Только изображения   ·   "+s.images:"Фото "+s.images+"    Прочие объекты "+(j.used-s.images);
+        if(j.id===PROCESS) return s.onlyImages?"Только изображения   ·   "+s.images:"Фото "+s.images+"    Прочие "+(j.used-s.images);
         if(!c) return j.kind?"Укажите объекты":"Нет объектов";
         if(j.kind) return (j.edited?"Ваш выбор":j.used?"По краске":s.preset&&s.preset[j.kind]?"Образец 8244":"По имени")+"   ·   "+c;
         return (j.declared?"По легенде":"По макету")+"   ·   "+c;
@@ -1642,7 +1839,7 @@
         s.jobs.sort(jobsort);
     }
     function dialog(s) {
-        var win=new Window("dialog",TITLE+"   /   1.1.2");
+        var win=new Window("dialog",TITLE+"   /   1.2.0");
         win.orientation="column";win.alignChildren="fill";win.margins=15;win.spacing=9;
         var src=row(win),labels=[],i;
         for(i=0;i<doc.artboards.length;i++)labels.push((i+1)+"   "+doc.artboards[i].name);
@@ -1655,14 +1852,23 @@
             status="Нет доступных объектов. Откройте «Проверка».";
             if(s.cut)status="Контур найден. Внутри нет доступных объектов. Откройте «Проверка».";
         }
-        st(win,status,638);
+        st(win,s.resultText||status,660);
         var panel=win.add("panel",undefined,"Монтажные области");panel.alignChildren="fill";panel.margins=[12,15,12,10];panel.spacing=4;
         var size=7,rows=[],page=0,result=null;
         function oneRow(){
             var g=row(panel);
-            var choice=fixed(check(g," ",false),260,27);
-            var msg=st(g,"",204);
-            var edit=btn(g,"Объекты…",121,function(){if(choice.job){picker(s,choice.job);display();}});
+            var choice=fixed(check(g," ",false),241,27);
+            var msg=st(g,"",177);
+            var edit=btn(g,"Объекты…",95,function(){if(choice.job){picker(s,choice.job);display();}});
+            var replace=btn(g,"Заменить…",101,function(){
+                if(!choice.job)return;
+                var q=replaceDialog(s,choice.job);
+                if(!q)return;
+                s.knockout=ko.value;
+                result={idx:s.idx,repaint:q,state:pack(s),remember:remember.value};
+                win.close(2);
+            });
+            replace.helpTip="Заменить эту краску во всех совпадениях на исходной этикетке";
             choice.onClick=function(){
                 var j=this.job;if(!j)return;
                 j.on=this.value;
@@ -1671,7 +1877,7 @@
                 }
                 display();
             };
-            rows.push({c:choice,m:msg,e:edit});
+            rows.push({c:choice,m:msg,e:edit,b:replace});
         }
         for(i=0;i<size;i++)oneRow();
         var nav=row(panel);var prev=btn(nav,"‹",40,function(){page--;display();});
@@ -1688,14 +1894,14 @@
         var line=row(opts);
         st(line,"Копия 1:1   ·   Шапка, размеры и контур сохраняются",382);
         line.spacing=18;
-        var remember=check(line,"Запомнить выбор в AI",true);
+        var remember=check(line,"Запомнить выбор в AI",s.remember!==false);
         line=row(opts);line.spacing=16;
         var ko=check(line,"Сохранить белую выворотку",s.knockout),photo=check(line,"В CMYK только изображения",s.onlyImages);
         ko.helpTip="Сохраняет белые объекты поверх плашки по пересечению их габаритов. Проверьте результат.";
         photo.onClick=function(){s.onlyImages=this.value;display();};
         var msg=multi(win,"",630,36),foot=row(win);
         var help=btn(foot,"Справка",102,function(){
-            alert("«Этикетка» — исходная монтажная область.\n\nНовые области повторяют размер исходной. Скрипт сохраняет оформление за пределами реза и сам контур. Над этикеткой появится название краски.\n\nДля покрытия нажмите «Объекты…». Слева прокручивайте список колесом. Щелчок по строке покажет объект, двойной щелчок или пробел изменит отметку. Справа щёлкните по самой этикетке. Меняйте масштаб кнопками «+» и «−», перетаскивайте мышью. «К объекту» приближает выбранную строку. Alt со щелчком переключает фокус между наложенными объектами. Для фото выберите контур маски.\n\nВ таблице показано число объектов. Первый экземпляр макета не меняется. Каждый запуск добавляет новый комплект.\n\nШапка остаётся цветной. Проверьте связи, шрифты, выворотки и наложения.",TITLE);
+            alert("«Этикетка» — исходная монтажная область.\n\nНовые области повторяют размер исходной. Скрипт сохраняет оформление за пределами реза и сам контур. Над этикеткой появится название краски.\n\nДля покрытия нажмите «Объекты…». Слева прокручивайте список колесом. Щелчок по строке покажет объект, двойной щелчок или пробел изменит отметку. Справа щёлкните по самой этикетке. Меняйте масштаб кнопками «+» и «−», перетаскивайте мышью. «К объекту» приближает выбранную строку. Alt со щелчком переключает фокус между наложенными объектами. Для фото выберите контур маски.\n\n«Заменить…» меняет краску сразу во всех совпадениях на исходной этикетке. Выберите плашку и подтвердите число объектов. Файл автоматически не сохраняется.\n\n«Собрать» создаёт новый комплект по текущему исходнику.\n\nШапка остаётся цветной. Проверьте связи, шрифты, выворотки и наложения.",TITLE);
         });
         var warn=btn(foot,"Проверка",123,function(){alert(s.warnings.join("\n\n")||"Предупреждений при анализе нет.",TITLE);});
         warn.enabled=s.warnings.length>0;
@@ -1708,10 +1914,11 @@
             page=Math.max(0,Math.min(m-1,page));
             for(var k=0;k<size;k++){
                 r=rows[k];j=s.jobs[page*size+k];
-                r.c.job=j;r.c.text=j?truncateText(j.title,34):" ";r.c.value=j?j.on:false;
+                r.c.job=j;r.c.text=j?truncateText(j.title,31):" ";r.c.value=j?j.on:false;
                 r.c.enabled=!!(j && (j.kind?s.choices.length:jobCount(s,j)>0 || j.on));
                 r.c.helpTip=j?j.title+(j.ink.sp?"\nОбразец «"+j.ink.sp.name+"»":j.kind&&!j.ink.col?"\nБудет создан новый образец":""):"";
                 r.m.text=j?infoLine(s,j):"";
+                r.b.visible=!!(j && j.used && sourcesFor(s,j.id).length);
                 r.e.visible=!!(j&&j.kind);r.e.enabled=!!s.choices.length;
             }
             prev.enabled=page>0;next.enabled=page+1<m;stat.text="  "+(page+1)+"  /  "+m;
@@ -1752,11 +1959,30 @@
                     tick(progress,1,"Читаю шапку, краски и текст…");
                     s=scan(choice.idx);
                     tick(progress,2,"Проверяю маски…");
-                    if(!choice.reset)try{s.saved=recall(s,retrieve(s));}catch(_){note(s,"Сохранённые отметки недоступны. Сверьте выбор.");}
+                    if(choice.repaint){
+                        s.resultText=choice.message;s.remember=choice.remember;
+                        if(choice.state)recall(s,choice.state);
+                        else note(s,"Проверьте выбор масок. У объектов нет постоянных идентификаторов.");
+                        for(var r=0;r<s.jobs.length;r++){
+                            var j=s.jobs[r];
+                            if(!jobCount(s,j))j.on=false;
+                            else if(choice.ok && j.id===choice.repaint.target)j.on=true;
+                        }
+                    }else if(!choice.reset)try{s.saved=recall(s,retrieve(s));}catch(_){note(s,"Сохранённые отметки недоступны. Сверьте выбор.");}
                     if(doc.documentColorSpace!==DocumentColorSpace.CMYK)note(s,"Документ в RGB. Проверьте преобразование в CMYK.");
                 }finally{stopProgress(progress);}
                 lastContext="Настройки разбора";
                 choice=dialog(s);
+                if(choice && choice.repaint){
+                    lastContext="Замена цвета";
+                    try{
+                        choice.message=repaint(s,choice.repaint);choice.ok=true;
+                    }catch(err){
+                        alert("Замена остановлена.\n"+fmt(err),TITLE);
+                    }
+                    try{app.redraw();}catch(_){}
+                    continue;
+                }
                 if(choice && choice.run){
                     jobs=picked(s);
                     if(!jobs.length)return;
