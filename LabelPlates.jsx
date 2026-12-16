@@ -1,5 +1,5 @@
 ﻿#target illustrator
-/* Label Plates 1.1.1 | Разбор этикетки | Adobe Illustrator, ExtendScript ES3
+/* Label Plates 1.1.2 | Разбор этикетки | Adobe Illustrator, ExtendScript ES3
    Local only. Never saves the document. Source artwork is read, not repainted.
    The 8244 mask profile records geometry relative to the label cut, in points. */
 (function () {
@@ -172,6 +172,23 @@
         if(x.typename==="GroupItem" && x.pageItems.length===1 && x.pageItems[0].typename==="GroupItem") return effective(x.pageItems[0]);
         return bounds(x);
     }
+    // A linked photo can extend well outside its wrapper. Use the actual clipping
+    // rectangles before rejecting a group whose raw bounds miss the artboard.
+    function visibleGroupBox(x){
+        if(x.typename!=="GroupItem" || x.clipped)return effective(x);
+        var b=null,items=x.pageItems;
+        for(var i=0;i<items.length;i++){
+            var child=items[i];
+            if(!child.hidden && !val(child,"guides",false))b=union(b,visibleGroupBox(child));
+        }
+        return b;
+    }
+    function inCut(b,cut){
+        if(!b || !cut)return false;
+        var margin=5*MM;
+        return inside(b,cut) && b[0]>=cut[0]-margin && b[1]<=cut[1]+margin &&
+            b[2]<=cut[2]+margin && b[3]>=cut[3]-margin;
+    }
     // Inspect nested artwork before deciding which objects belong to an ink.
     // A clipped image is a single object for this spatial pass.
     function dimensionText(x) {
@@ -186,8 +203,11 @@
     }
     function inspectEntry(s,x,b,layer,base) {
         var hint=base||role(val(x,"name","")),a={x:x,b:b,layer:layer,hint:hint},i,p,paint,child;
-        if(!b || x.hidden || val(x,"guides",false) || hint==="skip"){a.ignore=true;return a;}
-        if(hint==="head" || hint==="dim")return a;
+        if(!b || x.hidden || val(x,"guides",false)){a.ignore=true;return a;}
+        if(hint==="skip"){
+            if(s.retryCut && inCut(b,s.retryCut))hint=a.hint="";
+            else {s.skippedBoxes.push(b);a.ignore=true;return a;}
+        }
         if(x.typename==="GroupItem" && !x.clipped){
             a.kids=[];
             var items=x.pageItems;
@@ -196,25 +216,31 @@
                 a.kids.push(inspectEntry(s,child,effective(child),layer,hint));
             }
         }else{
-            if(!hint && dimensionText(x))a.measure=true;
+            if(dimensionText(x))a.measure=true;
             p=pathOf(x);
             if(p && !p.clipping){
                 paint=p.stroked?p.strokeColor:p.filled?p.fillColor:null;
-                if(paint && paint.typename==="SpotColor" && role(paint.spot.name)==="die")a.hint="die";
+                if(paint && paint.typename==="SpotColor" && role(paint.spot.name)==="die"){
+                    a.hint="die";a.cutInk=true;
+                }
                 // An unnamed outline can be a process stroke or an expanded green ring.
-                if(!a.hint && (p.stroked && !p.filled || x.typename==="CompoundPathItem" && green(paint))){
+                if(p.stroked && !p.filled || x.typename==="CompoundPathItem" && green(paint)){
                     if(green(paint) || (paint && paint.typename==="SpotColor" && isGuide(paint.spot.name)))
                         a.outline=true;
                 }
             }
-            if(p && p.stroked && !p.filled && !p.clipping && !a.hint)a.frame=true;
+            if(p && p.stroked && !p.filled && !p.clipping)a.frame=true;
             s.parts.push(a);
         }
-        if((a.hint==="die" || a.outline) && w(b)>0 && h(b)>0 && inside(b,s.rect)){
-            var area=w(b)*h(b),size=w(s.rect)*h(s.rect),priority=a.outline?1:a.kids?2:3;
+        if(p && (a.hint==="die" || a.outline) && w(b)>0 && h(b)>0 && inside(b,s.rect)){
+            var area=w(b)*h(b),size=w(s.rect)*h(s.rect),priority=1;
+            if(a.cutInk)priority=5;
+            else if(a.hint==="die" && (a.frame || a.outline))priority=4;
+            else if(a.outline)priority=3;
+            else if(role(val(x,"name",""))==="die")priority=2;
             if(area>=size*0.025 && area<size*0.99 &&
                 (!s.cut || priority>s.cutPriority || (priority===s.cutPriority && area>w(s.cut)*h(s.cut)))){
-                s.cut=b;s.cutPriority=priority;
+                s.cut=b;s.cutPriority=priority;s.cutEntry=a;
             }
         }
         return a;
@@ -228,9 +254,17 @@
         for(i=0;i<n;i++){
             x=items[i];
             if (x.parent.typename!=="Layer" || (x.parent!==L && x.parent.name!==L.name) || val(x,"guides",false)) continue;
-            b=effective(x); if(!b) continue;
+            b=effective(x);
+            if(x.typename==="GroupItem" && (!b || (hit(b,s.rect,0) && (!inside(b,s.rect) || w(b)>w(s.rect) || h(b)>h(s.rect)))))
+                b=visibleGroupBox(x)||b;
+            if(!b)continue;
             s.busy.push(b);
-            if(!v || r==="skip" || x.hidden || !inside(b,s.rect)) continue;
+            if(!inside(b,s.rect))continue;
+            if(!v || x.hidden){s.hiddenBoxes.push({b:b,layer:here});continue;}
+            if(r==="skip"){
+                if(here.indexOf(TITLE+" • ")>=0)continue;
+                if(!s.retryCut || !inCut(b,s.retryCut)){s.skippedBoxes.push(b);continue;}
+            }
             if(w(b)>w(s.rect)*1.3 && !clipOf(x))
                 note(s,"Есть объект шире монтажной области. Проверьте группировку и вылеты.");
             s.page.push(inspectEntry(s,x,b,here,r));
@@ -239,7 +273,7 @@
     // A swatch may have an arbitrary name and a Lab preview. Check the physical
     // dimension above the frame before treating such a stroke as a cutting line.
     function measuredFrame(s) {
-        if(s.cut && s.cutPriority>1)return;
+        if(s.cut && s.cutPriority>=4)return;
         var i,j,a,b,mmText,size,c,delta,best=1e6;
         for(i=0;i<s.parts.length;i++){
             a=s.parts[i];
@@ -252,7 +286,7 @@
                 if(Math.abs(w(b)-size)>3.5 || h(b)<10 || Math.abs(cx(b)-cx(a.b))>w(b)*0.25)continue;
                 delta=a.b[3]-b[1];
                 if(delta>=-1 && delta<=30 && delta<best){
-                    best=delta;s.cut=b;c.outline=true;
+                    best=delta;s.cut=b;c.outline=true;s.cutEntry=c;
                 }
             }
         }
@@ -278,6 +312,13 @@
         if(a.ignore)return;
         var b=a.b,k=a.hint,i;
         if(a.measure && (!s.cut || !inside(b,s.cut)))k="dim";
+        // A service layer can also contain the entire pasted label. A layer
+        // name alone must never exempt that artwork from separation.
+        if(s.cut && hit(b,s.cut,0.1) && a!==s.cutEntry && !a.cutInk && !a.measure){
+            if(k==="head" || k==="dim" || k==="die"){
+                if(!(a.frame && nearBox(b,s.cut,1)))k="";
+            }
+        }
         if(!k && a.kids){
             // Even a single parent may contain a header, dimensions, a cut and the inks.
             for(i=0;i<a.kids.length;i++)classify(s,a.kids[i]);
@@ -286,7 +327,7 @@
         if(s.cut && !hit(b,s.cut,0.1)){
             // Includes table borders, outlined lettering, SKU, swatches and side notes.
             if(k!=="dim")k=b[3]>=s.cut[1]?"head":"outside";
-        }else if(!k && s.cut && a.outline && nearBox(b,s.cut,1))k="die";
+        }else if(a===s.cutEntry || (s.cut && a.outline && nearBox(b,s.cut,1)))k="die";
         else if(!k && !s.cut && s.split!==null && b[3]>=s.split)k="head";
         if(k){a.fixed=true;s[k].push(a);return;}
         s.art.push(a);
@@ -334,7 +375,7 @@
                 d=Math.abs(dx)+2*dy; if(d<score){score=d;best=ch;}
             }
             if(id && best && best.id.indexOf("S:")===0 && best.id!==id)
-                note(s,"Рядом с «"+t+"» другой образец. Использовано имя из подписи.");
+                note(s,"Рядом с «"+t+"» образец «"+idTitle(s,best.id)+"». Сверьте его с краской в рисунке.");
             if(!id && best && best.id.indexOf("S:")===0) id=best.id;
             if(!id && best && /^(P:|G:)/.test(best.id) && (finish(t)||/^(pantone|пантон|pms|black\s*\d)/i.test(t))) {
                 id=best.id; s.flat[id]=id; s.inks[id]={name:t,col:best.col};
@@ -593,9 +634,15 @@
         }
         return result;
     }
-    function scan(idx) {
+    function countInside(boxes,b){
+        var n=0;
+        for(var i=0;i<boxes.length;i++)if(inside(boxes[i],b))n++;
+        return n;
+    }
+    function scan(idx,retryCut) {
         var board=doc.artboards[idx],a=board.artboardRect;
         var s={idx:idx,name:board.name,rect:[a[0],a[1],a[2],a[3]],head:[],dim:[],die:[],outside:[],art:[],busy:[],page:[],parts:[],
+            retryCut:retryCut,skippedBoxes:[],hiddenBoxes:[],
             selected:[],sel:{},words:[],chips:[],declared:{},order:{},inks:{},flat:{},alias:{},warnings:[],
             leaves:[],choices:[],roots:[],images:0,used:{},backgrounds:{},jobs:[],onlyImages:false,knockout:true};
         var i,q=doc.selection;
@@ -616,6 +663,24 @@
         lastContext="";
         registerArtwork(s);
         lastContext="";
+        if(s.cut && !count(s.used) && !retryCut && countInside(s.skippedBoxes,s.cut)){
+            var recovered=scan(idx,s.cut);
+            if(count(recovered.used)){
+                note(recovered,"Объекты найдены по контуру на слое или в группе с именем продукта. Проверьте состав красок.");
+                return recovered;
+            }
+        }
+        if(!s.leaves.length){
+            var hidden=0,hiddenLayer="";
+            for(i=0;i<s.hiddenBoxes.length;i++)if(inside(s.hiddenBoxes[i].b,s.focus)){
+                hidden++;if(!hiddenLayer)hiddenLayer=s.hiddenBoxes[i].layer;
+            }
+            var reason=s.cut?"Контур найден. Внутри нет доступных объектов для разбора.":"В этой области нет доступных объектов для разбора.";
+            if(hidden)reason+=" Скрыто объектов или групп — "+hidden+". Проверьте видимость на слое «"+hiddenLayer+"».";
+            else if(s.art.length)reason+=" Проверьте типы объектов ниже. Символы и эффекты могут требовать разбора оформления на копии.";
+            else reason+=" Проверьте активную область и видимость рисунка в панели «Слои».";
+            s.warnings.unshift(reason);
+        }
         s.preset=profile8244(s);
         buildJobs(s);
         return s;
@@ -679,11 +744,29 @@
         s.jobs.push(job);
         return job;
     }
+    function plateKey(name){
+        return key(clean(name).replace(/\s*\(макет\)\s*$/i,""));
+    }
+    // An unused caption and a nearby swatch can describe the same ink. Keep
+    // the real swatch when artwork uses it. Never merge two inks in actual use.
+    function preferUsedInks(s,all){
+        var preferred={},id,k,old;
+        for(id in all)if(all.hasOwnProperty(id) && id!==PROCESS){
+            k="$"+plateKey(s.declared[id]||idTitle(s,id));if(k==="$")continue;
+            old=preferred[k];
+            if(!old){preferred[k]=id;continue;}
+            if(s.used[old] && s.used[id])continue;
+            if(s.used[id] || (!s.used[old] && id.indexOf("S:")===0 && old.indexOf("M:")===0)){
+                all[old]=false;preferred[k]=id;
+            }else all[id]=false;
+        }
+    }
     function buildJobs(s) {
         var all={},id,i,j,kind,t,seen={},a=s.jobs,def;
         for(id in s.declared) if(s.declared.hasOwnProperty(id)) all[id]=true;
         for(id in s.used) if(s.used.hasOwnProperty(id)) all[id]=true;
-        for(id in all) if(all.hasOwnProperty(id)){
+        preferUsedInks(s,all);
+        for(id in all) if(all.hasOwnProperty(id) && all[id]){
             // The process plate has a fixed name independent of header or swatch text.
             if(id===TECH || id===PAPER || id===BAD)continue;
             if(id===PROCESS){
@@ -698,11 +781,12 @@
             if(!kind && !s.used[id]) kind="assign";
             j=makeJob(s,id,t,kind);
             if(kind) seen[kind]=true;
+            seen["$"+key(t)]=true;
         }
         def=[["white","Белила флекса"],["soft","Матовый софт-тач лак"],["foil","Тиснение серебро"]];
         for(i=0;i<def.length;i++){
             kind=def[i][0];t=def[i][1];
-            if(seen[kind])continue;
+            if(seen[kind] || seen["$"+key(t)])continue;
             id=s.alias["$"+key(t)];
             if(!id||id==="?") id="M:"+key(t);
             makeJob(s,id,t,kind);
@@ -1558,15 +1642,20 @@
         s.jobs.sort(jobsort);
     }
     function dialog(s) {
-        var win=new Window("dialog",TITLE+"   /   1.1.1");
+        var win=new Window("dialog",TITLE+"   /   1.1.2");
         win.orientation="column";win.alignChildren="fill";win.margins=15;win.spacing=9;
         var src=row(win),labels=[],i;
         for(i=0;i<doc.artboards.length;i++)labels.push((i+1)+"   "+doc.artboards[i].name);
         st(src,"Исходник",72);
         var ab=fixed(src.add("dropdownlist",undefined,labels),336,27);ab.selection=s.idx;
         st(src,s.preset?"Этикетка    136 × 107 мм":s.cut?"Контур    "+mm(w(s.cut))+" × "+mm(h(s.cut))+" мм":"Без линии реза",212);
-        var caption=st(win,s.leaves.length? (s.saved?"Загружен ваш выбор из файла.  ":s.preset?"Макет 8244   /   Маски по размерам и положению.  ":"")+
-               "Проверьте галочки и нажмите «Собрать».":"Здесь не найдена этикетка. Выберите другую область сверху.",638);
+        var status="Объектов на этикетке  "+s.leaves.length+"     ·     Изображений  "+s.images;
+        if(s.saved)status+="     ·     Выбор загружен из файла";
+        if(!s.leaves.length){
+            status="Нет доступных объектов. Откройте «Проверка».";
+            if(s.cut)status="Контур найден. Внутри нет доступных объектов. Откройте «Проверка».";
+        }
+        st(win,status,638);
         var panel=win.add("panel",undefined,"Монтажные области");panel.alignChildren="fill";panel.margins=[12,15,12,10];panel.spacing=4;
         var size=7,rows=[],page=0,result=null;
         function oneRow(){
@@ -1629,6 +1718,7 @@
             var a=picked(s),ready=!!a.length,reason="";
             for(k=0;k<a.length;k++)if(!jobCount(s,a[k])) {ready=false;reason="Нужны объекты для «"+a[k].title+"».";}
             if(!a.length)reason="Отметьте хотя бы одну краску или маску.";
+            if(!s.leaves.length){ready=false;reason="Проверьте видимость рисунка в панели «Слои»."; }
             go.text="Собрать   ·   "+a.length;go.enabled=ready;
             msg.text=(reason || "Новые области будут добавлены справа или ниже. Исходные области сохранятся.")+"\n"+
                 (s.warnings.length?"Проверка ("+s.warnings.length+")    "+truncateText(s.warnings[0],76):"Название краски появится над этикеткой. Размер области не изменится.");
